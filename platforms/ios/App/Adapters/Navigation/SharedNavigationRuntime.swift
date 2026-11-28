@@ -7,6 +7,12 @@ import MotoNavigationCore
 final class SharedNavigationRuntime {
     var onSnapshot: ((MotoNavCoreSnapshot) -> Void)?
     var onFailure: ((String) -> Void)?
+    /// Altitude is not part of the shared nav core snapshot: the terminal has no
+    /// barometer and the C++ core does not consume altitude at all. Keep this
+    /// projection in the platform layer and forward it to BLE separately.
+    var onAltitude: ((AltitudeReading) -> Void)?
+
+    private var altitudeTracker = AltitudeTracker()
 
     private let bridge = MotoNavCoreBridge()
     private let locationSource: any NavigationLocationSource
@@ -38,6 +44,8 @@ final class SharedNavigationRuntime {
     @discardableResult
     func start(destination: WGS84Point, destinationPOIID: String? = nil) -> Bool {
         stop()
+        // Ascent/descent are per ride, so every new destination starts fresh.
+        altitudeTracker.reset()
         self.destinationPOIID = destinationPOIID
         publish(bridge.reset())
         publish(bridge.setNetworkStateName("online"))
@@ -106,6 +114,13 @@ final class SharedNavigationRuntime {
             headingDeg: fix.courseDeg ?? .nan,
             timestampMs: UInt64(max(0, fix.timestamp.timeIntervalSince1970 * 1_000))
         )
+        if let altitudeM = fix.altitudeM,
+           let reading = altitudeTracker.accept(
+               altitudeM: altitudeM,
+               at: fix.timestamp.timeIntervalSince1970
+           ) {
+            onAltitude?(reading)
+        }
         publish(commands)
     }
 

@@ -526,6 +526,9 @@ moto::ble::AckStatus PhoneNavBridge::on_message(
             const std::lock_guard<std::mutex> lock(state_mutex_);
             phone_session_id_ = value.session_id;
             music_page_enabled_ = media;
+            altitude_page_enabled_ =
+                value.state == moto::ble::ConnectionState::Ready &&
+                (value.capabilities & moto::ble::CapabilityAltitude) != 0U;
             switch (value.state) {
               case moto::ble::ConnectionState::Ready:
                 ui_phone_connection_ = MOTO_UI_PHONE_ONLINE;
@@ -561,6 +564,8 @@ moto::ble::AckStatus PhoneNavBridge::on_message(
           consume_media(value);
         } else if constexpr (std::is_same_v<T, moto::ble::MapScene>) {
           return consume_map_scene(value);
+        } else if constexpr (std::is_same_v<T, moto::ble::AltitudeState>) {
+          consume_altitude(value);
         } else if constexpr (std::is_same_v<T, moto::ble::Ack>) {
           ESP_LOGD(kTag, "phone ack sequence=%u command=%u status=%u",
                    value.acknowledged_sequence, value.command_id,
@@ -571,6 +576,22 @@ moto::ble::AckStatus PhoneNavBridge::on_message(
         return moto::ble::AckStatus::Ok;
       },
       decoded.value);
+}
+
+void PhoneNavBridge::consume_altitude(
+    const moto::ble::AltitudeState& input) {
+  const bool has_reading =
+      (input.flags & moto::ble::AltitudeHasReading) != 0U;
+  {
+    const std::lock_guard<std::mutex> lock(state_mutex_);
+    snapshot_.has_altitude = has_reading;
+    snapshot_.altitude_m = static_cast<float>(input.altitude_m);
+    snapshot_.ascent_m = static_cast<float>(input.ascent_m);
+    snapshot_.descent_m = static_cast<float>(input.descent_m);
+  }
+  // Altitude arrives at roughly 1 Hz, so a full navigation present here is
+  // cheap and avoids a second incremental render path.
+  present_navigation();
 }
 
 void PhoneNavBridge::consume_navigation(
@@ -939,6 +960,7 @@ void PhoneNavBridge::render_pending() {
       render_phone_connection_ = ui_phone_connection_;
       render_demo_active_ = demo_active_;
       render_music_page_enabled_ = music_page_enabled_;
+      render_altitude_page_enabled_ = altitude_page_enabled_;
     }
     if (media) {
       render_media_state_ = media_state_;
@@ -969,6 +991,8 @@ void PhoneNavBridge::render_pending() {
     moto_nav_ui_set_demo_active(render_demo_active_ ? 1U : 0U);
     moto_nav_ui_set_music_page_enabled(
         render_music_page_enabled_ ? 1U : 0U);
+    moto_nav_ui_set_altitude_page_enabled(
+        render_altitude_page_enabled_ ? 1U : 0U);
     presenter_.apply_to_lvgl();
   } else if (motion) {
     moto_nav_ui_set_motion_state(&presenter_.ui_state());

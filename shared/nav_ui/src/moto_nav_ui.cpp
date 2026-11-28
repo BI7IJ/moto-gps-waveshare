@@ -171,6 +171,16 @@ struct Ui {
     char music_title_text[64]{};
     char music_artist_text[48]{};
 
+    // The fourth page hosts the altitude instrument when the phone sends
+    // AltitudeState. The music widgets stay in the tree and are hidden instead
+    // of destroyed so both views can swap at runtime without rebuilding LVGL
+    // objects on the render task.
+    lv_obj_t *altitude_group = nullptr;
+    lv_obj_t *altitude_value = nullptr;
+    lv_obj_t *altitude_totals = nullptr;
+    bool altitude_mode = false;
+    bool altitude_page_enabled = false;
+
     moto_music_command_callback_t music_callback = nullptr;
     void *music_callback_context = nullptr;
     moto_page_change_callback_t page_callback = nullptr;
@@ -198,6 +208,8 @@ void reset_ui_state() {
     ui.lifecycle_visual = LifecycleVisual::Hidden;
     ui.lifecycle_target = LifecycleVisual::Hidden;
     ui.music_page_enabled = true;
+    ui.altitude_page_enabled = false;
+    ui.altitude_mode = false;
     // Force the first geometry payload to bind every mutable LVGL line even
     // when its protocol revision happens to start at zero.
     ui.nav_route_generation = ~std::uint32_t{0};
@@ -274,6 +286,13 @@ void draw_vehicle_marker(lv_event_t *event) {
     lv_draw_triangle(layer, &triangle);
 }
 
+bool page_available(moto_ui_page_t page) {
+    if(page == MOTO_UI_PAGE_MUSIC) {
+        return ui.music_page_enabled || ui.altitude_page_enabled;
+    }
+    return page >= MOTO_UI_PAGE_NAVIGATION && page < MOTO_UI_PAGE_COUNT;
+}
+
 void update_page_dots() {
     for(int i = 0; i < MOTO_UI_PAGE_COUNT; ++i) {
         const bool active = i == static_cast<int>(ui.page);
@@ -281,7 +300,7 @@ void update_page_dots() {
         lv_obj_set_style_radius(ui.page_dots[i], px(3), 0);
         lv_obj_set_style_bg_color(ui.page_dots[i], active ? kWhite : kGraphite, 0);
         lv_obj_set_x(ui.page_dots[i], px(145 + i * 22 - (active ? 5 : 0)));
-        const bool available = i != MOTO_UI_PAGE_MUSIC || ui.music_page_enabled;
+        const bool available = page_available(static_cast<moto_ui_page_t>(i));
         if(ui.page_dots_visible && available) {
             lv_obj_remove_flag(ui.page_dots[i], LV_OBJ_FLAG_HIDDEN);
         } else {
@@ -323,7 +342,7 @@ void install_interaction_wake(lv_obj_t *object) {
 
 void show_page(moto_ui_page_t page, bool reveal_on_same_page = false) {
     if(page < MOTO_UI_PAGE_NAVIGATION || page >= MOTO_UI_PAGE_COUNT) return;
-    if(page == MOTO_UI_PAGE_MUSIC && !ui.music_page_enabled) {
+    if(!page_available(page)) {
         page = MOTO_UI_PAGE_NAVIGATION;
     }
     const bool changed = page != ui.page;
@@ -353,7 +372,7 @@ void gesture_event(lv_event_t *) {
     } else {
         return;
     }
-    if(!ui.music_page_enabled && next == MOTO_UI_PAGE_MUSIC) {
+    if(!page_available(static_cast<moto_ui_page_t>(next))) {
         next = direction == LV_DIR_LEFT ? MOTO_UI_PAGE_NAVIGATION
                                         : MOTO_UI_PAGE_COMPASS;
     }
@@ -1838,6 +1857,78 @@ void create_music_page() {
     }
 }
 
+void set_altitude_mode(bool enabled) {
+    if(ui.altitude_group == nullptr || ui.altitude_mode == enabled) return;
+    ui.altitude_mode = enabled;
+    lv_obj_t *page = ui.pages[MOTO_UI_PAGE_MUSIC];
+    const std::uint32_t count = lv_obj_get_child_count(page);
+    for(std::uint32_t index = 0; index < count; ++index) {
+        lv_obj_t *child =
+            lv_obj_get_child(page, static_cast<int32_t>(index));
+        const bool is_altitude = child == ui.altitude_group;
+        if(is_altitude == enabled) {
+            lv_obj_remove_flag(child, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(child, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    // Re-apply the LIKE-button visibility rule that the blanket reveal above
+    // would otherwise undo.
+    if(!enabled) update_music_view();
+}
+
+void create_altitude_view() {
+    lv_obj_t *page = ui.pages[MOTO_UI_PAGE_MUSIC];
+    ui.altitude_group = lv_obj_create(page);
+    lv_obj_remove_style_all(ui.altitude_group);
+    lv_obj_set_size(ui.altitude_group, MOTO_UI_CANVAS_WIDTH,
+                    MOTO_UI_CANVAS_HEIGHT);
+    lv_obj_set_pos(ui.altitude_group, 0, 0);
+    lv_obj_remove_flag(ui.altitude_group, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(ui.altitude_group, LV_OBJ_FLAG_GESTURE_BUBBLE);
+
+    lv_obj_t *title = make_label(ui.altitude_group, &lv_font_montserrat_16,
+                                 kQuiet, "ALTITUDE");
+    lv_obj_set_style_text_letter_space(title, px(4), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, px(48));
+
+    ui.altitude_value = make_label(ui.altitude_group, &lv_font_montserrat_48,
+                                   kWhite, "--");
+    lv_obj_align(ui.altitude_value, LV_ALIGN_CENTER, 0, px(-14));
+
+    lv_obj_t *unit = make_label(ui.altitude_group, &lv_font_montserrat_20,
+                                kQuiet, "m");
+    lv_obj_set_style_text_letter_space(unit, px(2), 0);
+    lv_obj_align(unit, LV_ALIGN_CENTER, 0, px(34));
+
+    ui.altitude_totals = make_label(ui.altitude_group, &lv_font_montserrat_16,
+                                    kQuiet, "ASC --   DESC --");
+    lv_obj_set_style_text_letter_space(ui.altitude_totals, px(1), 0);
+    lv_obj_align(ui.altitude_totals, LV_ALIGN_BOTTOM_MID, 0, px(-49));
+
+    lv_obj_add_flag(ui.altitude_group, LV_OBJ_FLAG_HIDDEN);
+}
+
+void update_altitude_view(const moto_ui_state_t *state) {
+    char value[16];
+    if(state->has_altitude) {
+        std::snprintf(value, sizeof(value), "%d",
+                      static_cast<int>(state->altitude_m));
+    } else {
+        std::snprintf(value, sizeof(value), "--");
+    }
+    lv_label_set_text(ui.altitude_value, value);
+    char totals[40];
+    if(state->has_altitude) {
+        std::snprintf(totals, sizeof(totals), "ASC %u   DESC %u",
+                      static_cast<unsigned>(state->ascent_m),
+                      static_cast<unsigned>(state->descent_m));
+    } else {
+        std::snprintf(totals, sizeof(totals), "ASC --   DESC --");
+    }
+    lv_label_set_text(ui.altitude_totals, totals);
+}
+
 void set_boot_content_opacity(void *object, int32_t opacity) {
     lv_obj_set_style_opa(static_cast<lv_obj_t *>(object), opacity, 0);
 }
@@ -1979,6 +2070,7 @@ extern "C" void moto_nav_ui_create(void) {
     create_speed_page();
     create_compass_page();
     create_music_page();
+    create_altitude_view();
     create_page_dots();
     // Press events are delivered to the topmost object under the finger, not
     // necessarily to its page. Register once across the finished tree so any
@@ -2002,6 +2094,9 @@ extern "C" void moto_nav_ui_create(void) {
 extern "C" void moto_nav_ui_set_state(const moto_ui_state_t *state) {
     if(state == nullptr || ui.screen == nullptr) return;
     show_page(state->page);
+    // The fourth page shows the altitude instrument when the phone reports a
+    // reading, and falls back to the music player otherwise.
+    set_altitude_mode(state->has_altitude != 0);
     // Hidden pages do not need to be invalidated. Page changes immediately
     // apply a fresh snapshot through PhoneNavBridge, so this keeps every page
     // correct while avoiding three full page redraws per navigation update.
@@ -2010,6 +2105,8 @@ extern "C" void moto_nav_ui_set_state(const moto_ui_state_t *state) {
         case MOTO_UI_PAGE_SPEED: update_speedometer(state); break;
         case MOTO_UI_PAGE_COMPASS: update_compass(state); break;
         case MOTO_UI_PAGE_MUSIC:
+            if(ui.altitude_mode) update_altitude_view(state);
+            break;
         case MOTO_UI_PAGE_COUNT: break;
     }
 }
@@ -2100,7 +2197,17 @@ extern "C" void moto_nav_ui_set_music_state(const moto_music_state_t *state) {
 extern "C" void moto_nav_ui_set_music_page_enabled(uint8_t enabled) {
     if(ui.screen == nullptr) return;
     ui.music_page_enabled = enabled != 0;
-    if(!ui.music_page_enabled && ui.page == MOTO_UI_PAGE_MUSIC) {
+    // The page stays reachable while it hosts the altitude instrument.
+    if(!page_available(MOTO_UI_PAGE_MUSIC) && ui.page == MOTO_UI_PAGE_MUSIC) {
+        show_page(MOTO_UI_PAGE_NAVIGATION, true);
+    }
+    update_page_dots();
+}
+
+extern "C" void moto_nav_ui_set_altitude_page_enabled(uint8_t enabled) {
+    if(ui.screen == nullptr) return;
+    ui.altitude_page_enabled = enabled != 0;
+    if(!page_available(MOTO_UI_PAGE_MUSIC) && ui.page == MOTO_UI_PAGE_MUSIC) {
         show_page(MOTO_UI_PAGE_NAVIGATION, true);
     }
     update_page_dots();

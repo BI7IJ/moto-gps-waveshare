@@ -474,6 +474,17 @@ Error validate(const MapScene& value) {
   return Error::None;
 }
 
+Error validate(const AltitudeState& value) {
+  if ((value.flags & ~kKnownAltitudeFlags) != 0U) {
+    return Error::OutOfRange;
+  }
+  if ((value.flags & AltitudeHasReading) != 0U &&
+      (value.altitude_m < kAltitudeMinM || value.altitude_m > kAltitudeMaxM)) {
+    return Error::OutOfRange;
+  }
+  return Error::None;
+}
+
 Error validate(const DeviceCommand& value) {
   if (!valid_command_kind(value.kind) || !valid_display_page(value.page)) {
     return Error::InvalidEnum;
@@ -607,6 +618,11 @@ BytesResult encode_payload(const T& value) {
       writer.u8(static_cast<std::uint8_t>(building.building_class));
       write_points(building.points);
     }
+  } else if constexpr (std::is_same_v<T, AltitudeState>) {
+    writer.u8(value.flags);
+    writer.u16(static_cast<std::uint16_t>(value.altitude_m));
+    writer.u16(value.ascent_m);
+    writer.u16(value.descent_m);
   } else if constexpr (std::is_same_v<T, DeviceCommand>) {
     writer.u8(static_cast<std::uint8_t>(value.kind));
     writer.u16(value.command_id);
@@ -1448,10 +1464,28 @@ bool MapScene::operator==(const MapScene& rhs) const noexcept {
                   rhs.view_origin, rhs.radius_m, rhs.roads, rhs.buildings);
 }
 
+bool AltitudeState::operator==(const AltitudeState& rhs) const noexcept {
+  return std::tie(flags, altitude_m, ascent_m, descent_m) ==
+         std::tie(rhs.flags, rhs.altitude_m, rhs.ascent_m, rhs.descent_m);
+}
+
 bool DeviceCommand::operator==(const DeviceCommand& rhs) const noexcept {
   return std::tie(kind, command_id, page, x, y, event_time_ms) ==
          std::tie(rhs.kind, rhs.command_id, rhs.page, rhs.x, rhs.y,
                   rhs.event_time_ms);
+}
+
+MessageResult decode_altitude_state(ByteView payload) {
+  Reader reader(payload);
+  AltitudeState value;
+  if (begin_payload(reader)) {
+    value.flags = reader.u8();
+    value.altitude_m = static_cast<std::int16_t>(reader.u16());
+    value.ascent_m = reader.u16();
+    value.descent_m = reader.u16();
+    reader.require_end();
+  }
+  return decoded_result(std::move(value), reader);
 }
 
 MessageType message_type(const Message& message) noexcept {
@@ -1474,6 +1508,8 @@ MessageType message_type(const Message& message) noexcept {
           return MessageType::MediaState;
         } else if constexpr (std::is_same_v<T, MapScene>) {
           return MessageType::MapScene;
+        } else if constexpr (std::is_same_v<T, AltitudeState>) {
+          return MessageType::AltitudeState;
         } else {
           return MessageType::DeviceCommand;
         }
@@ -1500,6 +1536,7 @@ MessageResult decode_message(MessageType type, ByteView payload) {
       return decode_traffic_deviation(payload);
     case MessageType::MediaState: return decode_media_state(payload);
     case MessageType::MapScene: return decode_map_scene(payload);
+    case MessageType::AltitudeState: return decode_altitude_state(payload);
     case MessageType::DeviceCommand:
       return decode_device_command(payload);
   }

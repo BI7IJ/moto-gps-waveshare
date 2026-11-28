@@ -347,6 +347,15 @@ void NavPresenter::update(const NavSnapshot& snapshot) {
   ui_state_.speed_kph = rounded_saturated<std::uint16_t>(
       static_cast<double>(snapshot.speed_mps) * 3.6);
   ui_state_.speed_limit_kph = snapshot.speed_limit_kph;
+  ui_state_.has_altitude = snapshot.has_altitude ? 1 : 0;
+  // Altitude is signed, so it cannot use rounded_saturated() which clamps at
+  // zero; clamp to the protocol range instead.
+  const double altitude_m =
+      std::isfinite(snapshot.altitude_m) ? snapshot.altitude_m : 0.0;
+  ui_state_.altitude_m = static_cast<std::int16_t>(
+      std::clamp(std::lround(altitude_m), -1200L, 9000L));
+  ui_state_.ascent_m = rounded_saturated<std::uint16_t>(snapshot.ascent_m);
+  ui_state_.descent_m = rounded_saturated<std::uint16_t>(snapshot.descent_m);
   ui_state_.heading_deg = normalized_heading(snapshot.heading_deg);
   // Route, roads and buildings share one rider-centred transform. Besides
   // guaranteeing exact layer alignment, this avoids repeating trigonometry

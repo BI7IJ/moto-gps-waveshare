@@ -210,7 +210,8 @@ u16 heartbeat_interval_ms  >=250
 ```
 
 Capability bits: bit0 navigation, bit1 route geometry, bit2 traffic, bit3 media state, bit4
-touch commands, bit5 music commands, bit6 command ACK, bit7 map scene.
+touch commands, bit5 music commands, bit6 command ACK, bit7 map scene,
+bit8 altitude (optional, see 6.9).
 
 ### 6.2 Heartbeat (`0x02`, fixed 11 bytes)
 
@@ -422,7 +423,32 @@ C++ codec; the ESP32 `PhoneNavBridge` validates and atomically commits it, then 
 `NavPresenter` to the road and building LVGL layers. Implementing this path does not establish
 that map coverage in every region, weak-network behavior or road testing has been accepted.
 
-### 6.9 DeviceCommand (`0x20`, fixed 13 bytes)
+### 6.9 AltitudeState (`0x15`)
+
+Optional, fixed 6 bytes including the revision. The terminal has no barometer, no
+GNSS and no network of its own, so altitude can only come from the phone. The phone
+owns smoothing and per-ride totals; the terminal only renders.
+
+```text
+u8  revision
+u8  flags                 bit0 HasReading
+i16 altitude_m            smoothed altitude in metres, -1200..9000
+u16 ascent_m              session climb, metres, saturating
+u16 descent_m             session descent, metres, saturating
+```
+
+- Sent only when the phone advertises `CapabilityAltitude` (bit8). The terminal
+  also makes page four reachable only after it sees that bit; otherwise page four
+  stays the music player.
+- Page four reuses `display_page = 3` (Music) and its position in the swipe order.
+  With a reading it renders the altitude view; with `HasReading = 0` it falls back
+  to music. No new page enum value is introduced, so an older app never lands on a
+  page it does not know.
+- A negative `altitude_m` means below sea level. When `HasReading = 0` the field
+  must be 0.
+- 1 Hz is the recommended rate.
+
+### 6.10 DeviceCommand (`0x20`, fixed 13 bytes)
 
 ```text
 u8  revision

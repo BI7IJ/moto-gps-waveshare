@@ -64,6 +64,7 @@ class PhoneNavBridge {
       const moto::ble::RouteGeometry& input);
   void consume_traffic(const moto::ble::TrafficDeviation& input);
   void consume_media(const moto::ble::MediaState& input);
+  void consume_altitude(const moto::ble::AltitudeState& input);
   moto::ble::AckStatus consume_map_scene(const moto::ble::MapScene& input);
   // Requires state_mutex_. This helper never calls LVGL or the BLE sender.
   void apply_geometry_locked(moto::nav::NavSnapshot& target);
@@ -107,6 +108,8 @@ class PhoneNavBridge {
   moto::ble::MediaState render_media_state_{};
   bool music_page_enabled_ = false;
   bool render_music_page_enabled_ = false;
+  bool altitude_page_enabled_ = false;
+  bool render_altitude_page_enabled_ = false;
   moto_ui_phone_connection_t render_phone_connection_ =
       MOTO_UI_PHONE_OFFLINE;
   bool render_demo_active_ = false;

@@ -318,6 +318,23 @@ final class ESP32BLECentral: NSObject {
         flushPendingMediaState()
     }
 
+    /// Altitude is already smoothed and throttled to 1 Hz by AltitudeTracker,
+    /// so this path intentionally has no pending-state retention: a dropped
+    /// reading is replaced by the next one a second later.
+    func sendAltitude(_ reading: AltitudeReading) {
+        guard protocolReady, let codec else { return }
+        let input = MotoBLEAltitudeInput()
+        input.hasReading = true
+        input.altitudeM = reading.altitudeM
+        input.ascentM = reading.ascentM
+        input.descentM = reading.descentM
+        do {
+            _ = try send(codec.encodeAltitudeState(input))
+        } catch {
+            recoverFromTransportError(error.localizedDescription)
+        }
+    }
+
     /// Map scenes are sparse, low-frequency replacements.  Retain only the
     /// newest local window while disconnected or while a prior write drains.
     func sendMapScene(_ scene: OfflineMapSceneWindow) {

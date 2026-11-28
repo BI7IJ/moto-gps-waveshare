@@ -182,7 +182,8 @@ u16 heartbeat_interval_ms  >=250
 ```
 
 能力位：bit0 navigation、bit1 route geometry、bit2 traffic、bit3 media state、
-bit4 touch commands、bit5 music commands、bit6 command ACK、bit7 map scene。
+bit4 touch commands、bit5 music commands、bit6 command ACK、bit7 map scene、
+bit8 altitude（可选，见 6.9）。
 
 ### 6.2 Heartbeat (`0x02`, 固定 11 字节)
 
@@ -380,7 +381,28 @@ repeat building_count:
 校验并原子提交后，经 `NavPresenter` 交给道路与建筑 LVGL 图层。代码接入不等于
 所有地区的地图覆盖、弱网或道路实测已经验收。
 
-### 6.9 DeviceCommand (`0x20`, 固定 13 字节)
+### 6.9 AltitudeState (`0x15`)
+
+可选消息，固定 6 字节（含 revision）。终端没有气压计、没有 GNSS，也不联网，
+所以海拔只能由手机提供；手机负责平滑与本次骑行的累计，终端只做渲染。
+
+```text
+u8  revision
+u8  flags                 bit0 HasReading
+i16 altitude_m            平滑后的海拔，米，-1200..9000
+u16 ascent_m              本次累计爬升，米，饱和
+u16 descent_m             本次累计下降，米，饱和
+```
+
+- 只有手机在 `ConnectionStatus` 中声明 `CapabilityAltitude`（bit8）时才发送，
+  终端也只在收到该能力位后才让第四页可以翻到。未声明时第四页保持音乐播放器。
+- 第四页复用 `display_page = 3`（Music）的页面编号与翻页顺序：收到海拔数据时显示
+  海拔视图，`HasReading = 0` 时回落到音乐视图。这样不新增页面枚举值，旧版 App
+  不会出现在它不认识的页面上。
+- `altitude_m` 为负值表示低于海平面；`HasReading = 0` 时该字段必须为 0。
+- 建议发送频率 1 Hz，与海拔可读精度匹配。
+
+### 6.10 DeviceCommand (`0x20`, 固定 13 字节)
 
 ```text
 u8  revision

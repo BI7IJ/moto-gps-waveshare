@@ -116,6 +116,7 @@ enum class MessageType : std::uint8_t {
   TrafficDeviation = 0x12,
   MediaState = 0x13,
   MapScene = 0x14,
+  AltitudeState = 0x15,
   DeviceCommand = 0x20,
 };
 
@@ -273,6 +274,9 @@ enum Capability : std::uint32_t {
   CapabilityMusicCommands = 1U << 5U,
   CapabilityCommandAck = 1U << 6U,
   CapabilityMapScene = 1U << 7U,
+  // Optional. The phone sends AltitudeState (0x15) and may select the altitude
+  // page; devices that do not advertise this bit never see either.
+  CapabilityAltitude = 1U << 8U,
 };
 
 struct ConnectionStatus {
@@ -525,6 +529,28 @@ struct MapScene {
   bool operator==(const MapScene& rhs) const noexcept;
 };
 
+enum AltitudeFlag : std::uint8_t {
+  AltitudeHasReading = 1U << 0U,
+};
+
+constexpr std::uint8_t kKnownAltitudeFlags = AltitudeHasReading;
+
+// Smoothed GNSS altitude plus session totals. The phone owns the smoothing and
+// the accumulation so both endpoints show identical numbers; the device only
+// renders. Ascent/descent are metres and saturate at 65535 (65 km is far above
+// any realistic ride).
+struct AltitudeState {
+  std::uint8_t flags = 0;
+  std::int16_t altitude_m = 0;
+  std::uint16_t ascent_m = 0;
+  std::uint16_t descent_m = 0;
+
+  bool operator==(const AltitudeState& rhs) const noexcept;
+};
+
+constexpr std::int16_t kAltitudeMinM = -1200;
+constexpr std::int16_t kAltitudeMaxM = 9000;
+
 enum class DeviceCommandKind : std::uint8_t {
   PageSelected = 0,
   Tap = 1,
@@ -560,6 +586,7 @@ using Message = std::variant<ConnectionStatus,
                              TrafficDeviation,
                              MediaState,
                              MapScene,
+                             AltitudeState,
                              DeviceCommand>;
 
 using MessageResult = Result<Message>;

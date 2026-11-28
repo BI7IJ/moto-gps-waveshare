@@ -162,6 +162,17 @@ moto::ble::MediaState MediaStateFromInput(MotoBLEMediaStateInput *input) {
   return state;
 }
 
+moto::ble::AltitudeState AltitudeFromInput(MotoBLEAltitudeInput *input) {
+  moto::ble::AltitudeState state;
+  if (input.hasReading) {
+    state.flags |= moto::ble::AltitudeHasReading;
+  }
+  state.altitude_m = input.altitudeM;
+  state.ascent_m = input.ascentM;
+  state.descent_m = input.descentM;
+  return state;
+}
+
 moto::ble::MapRoadClass MapRoadClassFromName(NSString *name) {
   if ([name isEqualToString:@"motorway"]) return moto::ble::MapRoadClass::Motorway;
   if ([name isEqualToString:@"primary"]) return moto::ble::MapRoadClass::Primary;
@@ -246,7 +257,8 @@ moto::ble::ConnectionStatus PhoneConnectionStatus(
                         moto::ble::CapabilityTouchCommands |
                         moto::ble::CapabilityMusicCommands |
                         moto::ble::CapabilityCommandAck |
-                        moto::ble::CapabilityMapScene;
+                        moto::ble::CapabilityMapScene |
+                        moto::ble::CapabilityAltitude;
   status.session_id = session_id;
   status.max_frame_size =
       static_cast<std::uint16_t>(storage->maximum_frame_size);
@@ -501,6 +513,14 @@ moto::ble::ConnectionStatus PhoneConnectionStatus(
   auto *storage = static_cast<CodecStorage *>(_storage);
   return EncodeMessage(storage,
                        moto::ble::Message{MediaStateFromInput(input)},
+                       0, error);
+}
+
+- (NSArray<NSData *> *)encodeAltitudeState:(MotoBLEAltitudeInput *)input
+                                     error:(NSError **)error {
+  auto *storage = static_cast<CodecStorage *>(_storage);
+  return EncodeMessage(storage,
+                       moto::ble::Message{AltitudeFromInput(input)},
                        0, error);
 }
 

@@ -444,6 +444,9 @@ final class AppModel: ObservableObject {
         runtime.onFailure = { [weak self] message in
             self?.navigationFailure = message
         }
+        runtime.onAltitude = { [weak self] reading in
+            self?.bluetooth.sendAltitude(reading)
+        }
     }
 
     private func beginRoutePreviewRequestIfPossible() {

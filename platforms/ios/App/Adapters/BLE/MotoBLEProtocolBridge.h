@@ -51,6 +51,15 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy) NSString *artistName;
 @end
 
+/// Phone-side altitude triplet. Smoothing and session ascent/descent totals are
+/// computed in Swift before encoding; the bridge owns only the wire layout.
+@interface MotoBLEAltitudeInput : NSObject
+@property(nonatomic) BOOL hasReading;
+@property(nonatomic) int16_t altitudeM;
+@property(nonatomic) uint16_t ascentM;
+@property(nonatomic) uint16_t descentM;
+@end
+
 @interface MotoBLEMapPointInput : NSObject
 @property(nonatomic) int32_t latitudeE6;
 @property(nonatomic) int32_t longitudeE6;
@@ -160,6 +169,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (nullable NSArray<NSData *> *)encodeMediaState:(MotoBLEMediaStateInput *)state
                                            error:(NSError **)error;
+
+- (nullable NSArray<NSData *> *)encodeAltitudeState:(MotoBLEAltitudeInput *)state
+                                              error:(NSError **)error;
 
 - (nullable NSArray<NSData *> *)encodeMapScene:(MotoBLEMapSceneInput *)scene
                                           error:(NSError **)error;

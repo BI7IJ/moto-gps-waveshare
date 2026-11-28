@@ -1,0 +1,76 @@
+name: iOS unsigned IPA release
+
+# Produces a downloadable unsigned IPA without uploading anything to Apple.
+# The IPA is published as a public release asset so it can be fetched on the
+# phone and re-signed by iloader/SideStore without a GitHub login.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (defaults to ipa-<run number>)
+        required: false
+  push:
+    paths:
+      - 'platforms/ios/**'
+      - 'shared/**'
+      - 'scripts/ios/**'
+      - '.github/workflows/ios-altitude-release.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-ipa-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app
+          xcodebuild -version
+
+      - name: Prepare Xcode project
+        run: |
+          command -v xcodegen || brew install xcodegen
+          xcodegen generate --spec platforms/ios/project.yml
+
+      - name: Build unsigned IPA
+        run: scripts/ios/build_sideload_ipa.sh
+
+      - name: Show build output
+        run: ls -l build/sideload && cat build/sideload/SHA256SUMS.txt
+
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-ipa-${{ github.run_number }}}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release delete "$tag" --yes --cleanup-tag
+          fi
+          gh release create "$tag" \
+            build/sideload/*.ipa \
+            build/sideload/SHA256SUMS.txt \
+            --title "MOTO GPS unsigned IPA ($tag)" \
+            --notes "Unsigned IPA built from ${GITHUB_SHA}. Re-sign on device with iloader or SideStore; no Apple developer account is involved."
+          echo "Release: ${{ github.server_url }}/${{ github.repository }}/releases/tag/$tag"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: MOTO-GPS-unsigned-IPA
+          path: |
+            build/sideload/*.ipa
+            build/sideload/SHA256SUMS.txt
+          if-no-files-found: error

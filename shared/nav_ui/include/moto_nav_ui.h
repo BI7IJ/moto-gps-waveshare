@@ -128,6 +128,13 @@ typedef struct {
     uint16_t speed_kph;
     uint16_t speed_limit_kph;
     uint16_t heading_deg;
+    /* Altitude is phone-sourced: the round screen has no barometer and no
+       GNSS. When has_altitude is 0 the altitude view stays in its waiting
+       state instead of showing a fabricated number. */
+    uint8_t has_altitude;
+    int16_t altitude_m;
+    uint16_t ascent_m;
+    uint16_t descent_m;
     uint8_t route_point_count;
     moto_ui_point_t route_points[MOTO_UI_ROUTE_POINT_CAPACITY];
     uint8_t road_point_count;
@@ -163,6 +170,14 @@ void moto_nav_ui_set_page_change_callback(
     void *context);
 void moto_nav_ui_set_music_state(const moto_music_state_t *state);
 void moto_nav_ui_set_music_page_enabled(uint8_t enabled);
+
+/**
+ * Makes the fourth page reachable while it renders the altitude instrument.
+ * The page itself is shared with the music player; whichever view has data is
+ * the one that renders. Keep this 0 until the phone advertises
+ * CapabilityAltitude, otherwise a swipe lands on an empty "--" page.
+ */
+void moto_nav_ui_set_altitude_page_enabled(uint8_t enabled);
 void moto_nav_ui_set_music_command_callback(
     moto_music_command_callback_t callback,
     void *context);

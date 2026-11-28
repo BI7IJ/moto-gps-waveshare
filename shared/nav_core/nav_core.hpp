@@ -80,6 +80,14 @@ struct NavSnapshot {
   float cross_track_distance_m = 0.0F;
   std::uint16_t speed_limit_kph = 0;
 
+  // Smoothed altitude comes from the phone: the device has no barometer and no
+  // GNSS of its own. The phone owns smoothing and session accumulation so the
+  // numbers on the round screen match the numbers in the app.
+  bool has_altitude = false;
+  float altitude_m = 0.0F;
+  float ascent_m = 0.0F;
+  float descent_m = 0.0F;
+
   // A small, bounded route window for the heading-up instrument view.  It is
   // intentionally part of the shared snapshot so Web and firmware render the
   // same geometry without retaining a second full route in the UI layer.
