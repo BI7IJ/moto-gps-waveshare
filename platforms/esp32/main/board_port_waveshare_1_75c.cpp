@@ -29,7 +29,10 @@ constexpr char kTag[] = "board_waveshare";
 // Keep internal SRAM available for BLE and heading task stacks. Two 320-row
 // PSRAM buffers reduce repeated map traversal and still overlap drawing with
 // QSPI DMA. A 32-row internal-buffer experiment exhausted BLE startup memory.
-constexpr std::uint16_t kDrawBufferHeight = 320;
+// 320-row transfers occasionally starved the QSPI DMA while NimBLE started up
+// ("DMA TX underflow"), which wedged esp_lcd and froze LVGL for good, so the
+// chunk is kept small enough that one stalled burst cannot take the panel down.
+constexpr std::uint16_t kDrawBufferHeight = 80;
 constexpr bool kDrawBuffersUsePsram = true;
 constexpr std::size_t kLvglExtraPoolBytes = 2U * 1024U * 1024U;
 static_assert(kLvglExtraPoolBytes <= LV_MEM_POOL_EXPAND_SIZE,

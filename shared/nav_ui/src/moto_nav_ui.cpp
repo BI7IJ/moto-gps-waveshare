@@ -156,6 +156,9 @@ struct Ui {
     lv_obj_t *compass_heading = nullptr;
     lv_obj_t *compass_cardinal = nullptr;
     lv_obj_t *compass_speed = nullptr;
+    // The speed keeps the heading's 48 px digits; only the unit is set at half
+    // that size, so the two are separate labels pinned either side of centre.
+    lv_obj_t *compass_speed_unit = nullptr;
     lv_obj_t *compass_ticks[kCompassTickCount]{};
     lv_point_precise_t compass_tick_points[kCompassTickCount][2]{};
     lv_obj_t *compass_letters[4]{};
@@ -1465,7 +1468,8 @@ void update_compass(const moto_ui_state_t *state) {
     lv_label_set_text(ui.compass_heading, heading);
     lv_label_set_text(ui.compass_cardinal, cardinal_name(state->heading_deg));
     char speed[20];
-    std::snprintf(speed, sizeof(speed), "%u km/h",
+    // The "km/h" unit is a separate, half-size label pinned beside these digits.
+    std::snprintf(speed, sizeof(speed), "%u",
                   static_cast<unsigned>(state->speed_kph));
     lv_label_set_text(ui.compass_speed, speed);
 
@@ -1769,13 +1773,30 @@ void create_compass_page() {
     lv_obj_set_style_bg_opa(index, LV_OPA_COVER, 0);
     lv_obj_set_style_transform_rotation(index, 450, 0);
 
+    // Heading and speed share the same type size so the two numbers read as one
+    // instrument; the three stacked blocks are re-centred around the rose to
+    // keep equal breathing room once the speed line grows.
     ui.compass_heading = make_label(page, &lv_font_montserrat_48, kAmber, "359°");
-    lv_obj_align(ui.compass_heading, LV_ALIGN_CENTER, 0, px(-37));
+    lv_obj_align(ui.compass_heading, LV_ALIGN_CENTER, 0, px(-52));
     ui.compass_cardinal = make_label(page, &lv_font_montserrat_20, kAmber, "N");
-    lv_obj_align(ui.compass_cardinal, LV_ALIGN_CENTER, 0, px(10));
-    ui.compass_speed = make_label(page, &lv_font_montserrat_20, kWhite, "72 km/h");
+    lv_obj_align(ui.compass_cardinal, LV_ALIGN_CENTER, 0, 0);
+
+    // The unit is half the type size of the digits. Both labels get a fixed
+    // width with the text hugging the inner edge, so the digits grow leftwards
+    // from the centre and the unit never drifts as 9 becomes 180.
+    ui.compass_speed = make_label(page, &lv_font_montserrat_48, kWhite, "72");
+    lv_obj_set_width(ui.compass_speed, px(150));
+    lv_obj_set_style_text_align(ui.compass_speed, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_style_text_letter_space(ui.compass_speed, px(1), 0);
-    lv_obj_align(ui.compass_speed, LV_ALIGN_CENTER, 0, px(57));
+    lv_obj_align(ui.compass_speed, LV_ALIGN_CENTER, px(-78), px(52));
+
+    ui.compass_speed_unit = make_label(page, &lv_font_montserrat_24, kWhite,
+                                       "km/h");
+    lv_obj_set_width(ui.compass_speed_unit, px(110));
+    lv_obj_set_style_text_align(ui.compass_speed_unit, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_align(ui.compass_speed_unit, LV_ALIGN_CENTER, px(58), px(52));
+    // The two baselines sit 4 px apart; lift the unit onto the digit line.
+    lv_obj_set_style_translate_y(ui.compass_speed_unit, px(-4), 0);
 }
 
 void create_music_page() {

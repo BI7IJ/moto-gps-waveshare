@@ -529,6 +529,13 @@ moto::ble::AckStatus PhoneNavBridge::on_message(
             altitude_page_enabled_ =
                 value.state == moto::ble::ConnectionState::Ready &&
                 (value.capabilities & moto::ble::CapabilityAltitude) != 0U;
+            // One line per handshake: it makes a stuck "CONNECTING" overlay
+            // diagnosable from a plain serial log.
+            ESP_LOGI(kTag,
+                     "phone status: state=%u caps=0x%08lx session=%lu",
+                     static_cast<unsigned>(value.state),
+                     static_cast<unsigned long>(value.capabilities),
+                     static_cast<unsigned long>(phone_session_id_));
             switch (value.state) {
               case moto::ble::ConnectionState::Ready:
                 ui_phone_connection_ = MOTO_UI_PHONE_ONLINE;
