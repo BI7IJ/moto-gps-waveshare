@@ -1,15 +1,27 @@
 #include "moto_nav_ui.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <type_traits>
 
 #include "lvgl.h"
 
-LV_FONT_DECLARE(moto_font_nav_16);
+#if defined(ESP_PLATFORM)
+#include "esp_heap_caps.h"
+#endif
+
+// Source Han Sans SC subsets. The 16 px face carries the whole GB2312 plane so
+// any city name the weather service returns can be rendered; the 20 px and
+// 28 px faces only need the small controlled vocabularies listed in
+// scripts/generate_fonts.sh.
+LV_FONT_DECLARE(moto_font_cn_16);
+LV_FONT_DECLARE(moto_font_cn_20);
+LV_FONT_DECLARE(moto_font_cn_28);
 
 namespace {
 
@@ -32,7 +44,6 @@ constexpr lv_color_t kRed = LV_COLOR_MAKE(0xFF, 0x4B, 0x43);
 constexpr lv_color_t kGreen = LV_COLOR_MAKE(0x69, 0xD4, 0x94);
 constexpr double kPi = 3.14159265358979323846;
 constexpr int kCompassTickCount = 24;
-constexpr int kSpeedTickCount = 18;
 constexpr int kDesignWidth = 360;
 constexpr std::uint32_t kPageDotsVisibleMs = 5'000;
 // Keep LVGL, the UI interpolation timer and IMU presentation on the same
@@ -68,6 +79,65 @@ constexpr double px(double value) {
 struct MapPolyline {
     const lv_point_precise_t *points = nullptr;
     std::uint16_t count = 0;
+};
+
+// The on-device passphrase keyboard funnels every key through one handler, so
+// the layout is plain data: a character to insert or a command to run.
+enum : std::uint8_t {
+    kKeyInsert = 0,
+    kKeyCancel,
+    kKeyMode,
+    kKeyShift,
+    kKeySpace,
+    kKeyBackspace,
+    kKeyClear,
+    kKeySubmit,
+};
+
+struct ConnectKey {
+    lv_obj_t *button = nullptr;
+    lv_obj_t *label = nullptr;
+    // Single ASCII character, or null for a command key. Mutable so a Shift
+    // tap can rewrite the key's own buffer in place.
+    char *text = nullptr;
+    std::uint8_t action = kKeyInsert;
+};
+
+constexpr int kKeyColumns = 10;
+constexpr int kKeyRows = 3;
+// Three letter rows plus six command keys (the extra one is Shift/symbol page).
+constexpr int kKeysPerPanel = kKeyColumns * kKeyRows + 6;
+// Layouts live at file scope so a Shift tap can re-letter the already-created
+// key objects in place. Switching case or symbol page never builds a widget.
+constexpr const char *kAlphaRows[kKeyRows] = {
+    "qwertyuiop",
+    "asdfghjkl_",
+    "zxcvbnm-.@",
+};
+// Every printable ASCII character legal in a WPA passphrase is reachable:
+// set A keeps the common ones, set B adds quotes, brackets, braces, angles,
+// backslash, caret and backtick that used to be impossible to type.
+constexpr const char *kSymbolRowsA[kKeyRows] = {
+    "1234567890",
+    "-_.@#$%&*+",
+    "!?/:;,=~()",
+};
+constexpr const char *kSymbolRowsB[kKeyRows] = {
+    "1234567890",
+    "\"'[]{}<>|^",
+    "\\`/?:;=+-_",
+};
+// A WiFi scan can return more rows than a BLE scan; two slots are reserved on
+// each tab: the rescan entry and the "forget / disconnect" action.
+constexpr int kConnectRowCapacity = MOTO_UI_WIFI_LIST_CAPACITY + 2;
+constexpr int kConnectRowHeight = 40;
+constexpr int kConnectRowGap = 4;
+
+// Only the link state is kept here; the accompanying sentences live in UI-owned
+// buffers so a caller's stack string is never referenced after it returns.
+struct ConnectState {
+    moto_ui_link_state_t wifi_state = MOTO_UI_LINK_IDLE;
+    moto_ui_link_state_t ble_state = MOTO_UI_LINK_IDLE;
 };
 
 struct Ui {
@@ -148,10 +218,15 @@ struct Ui {
     bool navigation_has_guidance = false;
     bool navigation_route_request_in_flight = false;
 
-    lv_obj_t *speed_arc = nullptr;
-    lv_obj_t *speed_value = nullptr;
-    lv_obj_t *speed_ticks[kSpeedTickCount]{};
-    lv_point_precise_t speed_tick_points[kSpeedTickCount][2]{};
+    // Weather is device-sourced (wifi_weather), not phone-sourced: the round
+    // screen has no weather sensor and no GNSS, and the city comes from the
+    // access network's egress IP. Every label starts in the "--" waiting
+    // layout so a swipe never lands on a fabricated reading.
+    lv_obj_t *weather_city = nullptr;
+    lv_obj_t *weather_condition = nullptr;
+    lv_obj_t *weather_temperature = nullptr;
+    lv_obj_t *weather_detail = nullptr;
+    lv_obj_t *weather_status = nullptr;
 
     lv_obj_t *compass_heading = nullptr;
     lv_obj_t *compass_cardinal = nullptr;
@@ -186,6 +261,62 @@ struct Ui {
 
     moto_music_command_callback_t music_callback = nullptr;
     void *music_callback_context = nullptr;
+
+    // ---- page 5: on-device connection setup -------------------------------
+    // The page owns no radio logic. It renders whatever the ESP32 network
+    // module reports and forwards taps through one callback, which keeps the
+    // LVGL task free of blocking scans.
+    lv_obj_t *connect_status = nullptr;
+    lv_obj_t *connect_tabs[2]{};
+    lv_obj_t *connect_tab_labels[2]{};
+    lv_obj_t *connect_list = nullptr;
+    lv_obj_t *connect_rows[kConnectRowCapacity]{};
+    lv_obj_t *connect_row_title[kConnectRowCapacity]{};
+    lv_obj_t *connect_row_meta[kConnectRowCapacity]{};
+    // Stable copies of the row strings: the list points at these buffers so a
+    // scan result never leaves a label referencing a freed caller buffer.
+    char connect_row_title_text[kConnectRowCapacity][40]{};
+    char connect_row_meta_text[kConnectRowCapacity][16]{};
+    // What each visible row means right now. Storing it beats re-deriving it
+    // from the list lengths, which shift between the tap and the handler.
+    std::uint8_t connect_row_action[kConnectRowCapacity]{};
+    std::uint8_t connect_row_index[kConnectRowCapacity]{};
+    char key_text[kKeysPerPanel * 2][2]{};
+    std::uint8_t connect_row_count = 0;
+    std::uint8_t connect_tab = 0;
+    moto_ui_wifi_list_t wifi_list{};
+    moto_ui_ble_list_t ble_list{};
+    ConnectState connect_state{};
+    char connect_ssid_text[40]{};
+    // Holds the full handshake-failure line from the network task.
+    char connect_wifi_detail[64]{};
+    char connect_ble_name[24]{};
+    char connect_ble_detail[40]{};
+    moto_connect_callback_t connect_callback = nullptr;
+    void *connect_callback_context = nullptr;
+
+    // Passphrase overlay. Two panels (letters and digits) are built once and
+    // toggled, so switching modes never allocates on the render task.
+    lv_obj_t *keyboard = nullptr;
+    lv_obj_t *keyboard_ssid = nullptr;
+    lv_obj_t *keyboard_value = nullptr;
+    // The caption doubles as a live character counter: a passphrase typed one
+    // key short still looks fine in the echo field, and the radio only reports
+    // it minutes later as "authentication failed".
+    lv_obj_t *keyboard_caption = nullptr;
+    char keyboard_caption_text[40]{};
+    lv_obj_t *keyboard_panel[2]{};
+    ConnectKey keys[kKeysPerPanel * 2]{};
+    // First insert-key index of each panel and the Shift key of each panel,
+    // recorded at build time so the in-place re-lettering needs no search.
+    std::uint8_t panel_key_base[2]{};
+    std::uint8_t shift_key_index[2]{};
+    std::uint8_t key_count = 0;
+    // 0 = alpha lower, 1 = alpha upper, 2 = symbols A, 3 = symbols B.
+    std::uint8_t keyboard_mode = 0;
+    char passphrase[MOTO_UI_PASSPHRASE_CAPACITY]{};
+    char pending_ssid[MOTO_UI_WIFI_SSID_CAPACITY]{};
+
     moto_page_change_callback_t page_callback = nullptr;
     void *page_callback_context = nullptr;
     moto_demo_change_callback_t demo_callback = nullptr;
@@ -193,7 +324,26 @@ struct Ui {
     bool music_page_enabled = true;
     bool demo_active = false;
     bool reduce_motion = false;
-} ui;
+};
+
+#if defined(ESP_PLATFORM)
+// Every widget handle for every page hangs off this struct, but only the LVGL
+// task ever touches it. Internal RAM on this board belongs to the BLE
+// controller and the WiFi driver, so the instance lives in PSRAM and the
+// internal allocation stays only as a fallback.
+void *allocate_ui_storage() {
+    void *storage = heap_caps_malloc(sizeof(Ui),
+                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (storage == nullptr) {
+        storage = heap_caps_malloc(sizeof(Ui), MALLOC_CAP_8BIT);
+    }
+    return storage;
+}
+
+Ui &ui = *new (allocate_ui_storage()) Ui{};
+#else
+Ui ui;
+#endif
 
 void reset_ui_state() {
     static_assert(std::is_trivially_copyable_v<Ui>,
@@ -297,14 +447,32 @@ bool page_available(moto_ui_page_t page) {
 }
 
 void update_page_dots() {
+    // Only pages the rider can actually reach get a dot, and the row is centred
+    // from that count: the music slot is hidden unless it has data, and a gap
+    // in the middle of the indicator reads as a broken page.
+    constexpr int kDotStep = 22;
+    int available = 0;
     for(int i = 0; i < MOTO_UI_PAGE_COUNT; ++i) {
-        const bool active = i == static_cast<int>(ui.page);
+        if(page_available(static_cast<moto_ui_page_t>(i))) ++available;
+    }
+    // Centre on the widest case (the active dot) so the row does not jump when
+    // the selection moves.
+    const int total = available > 0 ? (available - 1) * kDotStep + 16 : 0;
+    const int left = (360 - total) / 2;
+    int slot = 0;
+    for(int i = 0; i < MOTO_UI_PAGE_COUNT; ++i) {
+        const bool present = page_available(static_cast<moto_ui_page_t>(i));
+        const bool active = present && i == static_cast<int>(ui.page);
         lv_obj_set_size(ui.page_dots[i], px(active ? 16 : 5), px(5));
         lv_obj_set_style_radius(ui.page_dots[i], px(3), 0);
         lv_obj_set_style_bg_color(ui.page_dots[i], active ? kWhite : kGraphite, 0);
-        lv_obj_set_x(ui.page_dots[i], px(145 + i * 22 - (active ? 5 : 0)));
-        const bool available = page_available(static_cast<moto_ui_page_t>(i));
-        if(ui.page_dots_visible && available) {
+        if(!present) {
+            lv_obj_add_flag(ui.page_dots[i], LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        lv_obj_set_x(ui.page_dots[i], px(left + slot * kDotStep));
+        ++slot;
+        if(ui.page_dots_visible) {
             lv_obj_remove_flag(ui.page_dots[i], LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(ui.page_dots[i], LV_OBJ_FLAG_HIDDEN);
@@ -330,6 +498,12 @@ void reveal_page_dots() {
 }
 
 void interaction_event(lv_event_t *) {
+    // While the passphrase keyboard covers the page its keys must not wake the
+    // page indicator, which would otherwise be drawn on top of them.
+    if(ui.keyboard != nullptr &&
+       !lv_obj_has_flag(ui.keyboard, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
     reveal_page_dots();
 }
 
@@ -342,6 +516,9 @@ void install_interaction_wake(lv_obj_t *object) {
                                                   static_cast<int32_t>(index)));
     }
 }
+
+void connect_forward(moto_connect_action_t action, const char *ssid,
+                     const char *password);
 
 void show_page(moto_ui_page_t page, bool reveal_on_same_page = false) {
     if(page < MOTO_UI_PAGE_NAVIGATION || page >= MOTO_UI_PAGE_COUNT) return;
@@ -361,6 +538,16 @@ void show_page(moto_ui_page_t page, bool reveal_on_same_page = false) {
     // Navigation state arrives continuously. Only a real page transition or
     // user action may restart the five-second affordance timer.
     if(changed || reveal_on_same_page) reveal_page_dots();
+    // A list from a previous visit can be minutes old, and tapping an entry
+    // that has since gone quiet fails with 201 "network not found" — which the
+    // rider reads as a password problem. Rescanning on entry keeps every row
+    // real. Skipped while joined: a scan drops the link and the weather fetch
+    // would lose the connection it just paid for; tapping rescan is then an
+    // explicit "I want to switch".
+    if(changed && page == MOTO_UI_PAGE_CONNECT && !ui.wifi_list.scanning &&
+       ui.connect_state.wifi_state != MOTO_UI_LINK_READY) {
+        connect_forward(MOTO_CONNECT_SCAN_WIFI, nullptr, nullptr);
+    }
 }
 
 void gesture_event(lv_event_t *) {
@@ -375,9 +562,14 @@ void gesture_event(lv_event_t *) {
     } else {
         return;
     }
-    if(!page_available(static_cast<moto_ui_page_t>(next))) {
-        next = direction == LV_DIR_LEFT ? MOTO_UI_PAGE_NAVIGATION
-                                        : MOTO_UI_PAGE_COMPASS;
+    // The music/altitude page stays hidden until one of those sources has
+    // data. Skip it in the swipe direction instead of jumping to a fixed page,
+    // which used to trap the gesture against a page that was not there.
+    const int step = direction == LV_DIR_LEFT ? 1 : -1;
+    for(int attempt = 0; attempt < MOTO_UI_PAGE_COUNT &&
+                           !page_available(static_cast<moto_ui_page_t>(next));
+        ++attempt) {
+        next = (next + step + MOTO_UI_PAGE_COUNT) % MOTO_UI_PAGE_COUNT;
     }
     const auto requested = static_cast<moto_ui_page_t>(next);
     if(ui.page_callback != nullptr) {
@@ -1202,26 +1394,26 @@ void apply_lifecycle_content(LifecycleVisual visual) {
     lv_color_t title_color = kWhite;
     switch(visual) {
         case LifecycleVisual::PhoneOffline:
-            title = "CONNECT PHONE";
+            title = "连接手机";
             subtitle = "请打开手机应用";
             break;
         case LifecycleVisual::PhoneConnecting:
-            title = "CONNECTING";
+            title = "正在连接";
             subtitle = "正在建立连接";
             break;
         case LifecycleVisual::Connected:
-            title = "CONNECTED";
+            title = "已连接";
             subtitle = "连接成功";
             title_color = kGreen;
             break;
         case LifecycleVisual::Ready:
             kicker = "MOTO GPS / READY";
-            title = "READY TO RIDE";
+            title = "准备出发";
             subtitle = "请在手机选择目的地";
             break;
         case LifecycleVisual::Planning:
             kicker = "MOTO GPS / ROUTE";
-            title = "BUILDING ROUTE";
+            title = "规划路线中";
             subtitle = "正在规划路线";
             break;
         case LifecycleVisual::Hidden:
@@ -1371,7 +1563,7 @@ void update_nav_status(const moto_ui_state_t *state) {
     const char *text = "";
     lv_color_t color = kQuiet;
     if(ui.demo_active) {
-        lv_label_set_text(ui.nav_status, "DEMO RIDE");
+        lv_label_set_text(ui.nav_status, "演示模式");
         lv_obj_set_style_text_color(ui.nav_status, kWhite, 0);
         return;
     }
@@ -1382,12 +1574,12 @@ void update_nav_status(const moto_ui_state_t *state) {
         return;
     }
     switch(state->mode) {
-        case MOTO_UI_ACQUIRING_FIX: text = "ACQUIRING GPS"; color = kAmber; break;
-        case MOTO_UI_REROUTING: text = "REROUTING"; color = kAmber; break;
-        case MOTO_UI_OFFLINE: text = "ROUTE CACHED"; color = kQuiet; break;
-        case MOTO_UI_ARRIVED: text = "ARRIVED"; color = kGreen; break;
+        case MOTO_UI_ACQUIRING_FIX: text = "正在定位"; color = kAmber; break;
+        case MOTO_UI_REROUTING: text = "重新规划"; color = kAmber; break;
+        case MOTO_UI_OFFLINE: text = "离线路线"; color = kQuiet; break;
+        case MOTO_UI_ARRIVED: text = "已到达"; color = kGreen; break;
         case MOTO_UI_NAVIGATING:
-            if(state->online == 0) text = "NO HOTSPOT";
+            if(state->online == 0) text = "热点未连接";
             break;
     }
     lv_label_set_text(ui.nav_status, text);
@@ -1448,17 +1640,38 @@ void update_navigation(const moto_ui_state_t *state) {
     }
 }
 
-void update_speedometer(const moto_ui_state_t *state) {
-    char value[8];
-    std::snprintf(value, sizeof(value), "%u",
-                  static_cast<unsigned>(state->speed_kph));
-    lv_label_set_text(ui.speed_value, value);
-    lv_obj_align(ui.speed_value, LV_ALIGN_CENTER, 0, px(-10));
-    lv_arc_set_value(ui.speed_arc, std::min<int>(160, state->speed_kph));
-    for(int i = 0; i < kSpeedTickCount; ++i) {
-        const bool active = state->speed_kph >= static_cast<unsigned>(i * 10);
-        lv_obj_set_style_line_color(ui.speed_ticks[i], active ? kWhite : kGraphite, 0);
+void update_weather(const moto_weather_state_t *state) {
+    if(ui.weather_temperature == nullptr) return;
+    const auto has_text = [](const char *text) {
+        return text != nullptr && text[0] != '\0';
+    };
+    lv_label_set_text(ui.weather_city,
+                      has_text(state->city) ? state->city : "--");
+    lv_label_set_text(ui.weather_condition,
+                      has_text(state->condition) ? state->condition : "--");
+
+    char temperature[12];
+    if(state->valid) {
+        // Negative temperatures must keep their sign; %d already does that.
+        std::snprintf(temperature, sizeof(temperature), "%d°",
+                      static_cast<int>(state->temperature_c));
+    } else {
+        std::snprintf(temperature, sizeof(temperature), "--");
     }
+    lv_label_set_text(ui.weather_temperature, temperature);
+
+    char detail[48];
+    if(state->valid) {
+        std::snprintf(detail, sizeof(detail), "湿度 %u%%  风力 %u级",
+                      static_cast<unsigned>(state->humidity_percent),
+                      static_cast<unsigned>(state->wind_power));
+    } else {
+        std::snprintf(detail, sizeof(detail), "湿度 --  风力 --");
+    }
+    lv_label_set_text(ui.weather_detail, detail);
+
+    lv_label_set_text(ui.weather_status,
+                      has_text(state->status) ? state->status : "");
 }
 
 void update_compass(const moto_ui_state_t *state) {
@@ -1503,11 +1716,11 @@ void update_compass(const moto_ui_state_t *state) {
 }
 
 void update_music_view() {
-    lv_label_set_text(ui.music_source, ui.music.connected ? ui.music_source_text : "PHONE NOT CONNECTED");
+    lv_label_set_text(ui.music_source, ui.music.connected ? ui.music_source_text : "手机未连接");
     lv_label_set_text(ui.music_title, ui.music_title_text);
     lv_label_set_text(ui.music_artist, ui.music_artist_text);
     lv_label_set_text(ui.music_button_labels[1], ui.music.playing ? "II" : ">");
-    lv_label_set_text(ui.music_button_labels[3], ui.music.liked ? "SENT" : "LIKE");
+    lv_label_set_text(ui.music_button_labels[3], ui.music.liked ? "已喜欢" : "喜欢");
     if(ui.music.like_available) {
         lv_obj_remove_flag(ui.music_buttons[3], LV_OBJ_FLAG_HIDDEN);
     } else {
@@ -1607,7 +1820,7 @@ void create_navigation_page() {
     lv_obj_add_event_cb(ui.nav_marker, draw_vehicle_marker,
                         LV_EVENT_DRAW_MAIN_END, nullptr);
 
-    ui.nav_status = make_label(page, &lv_font_montserrat_16, kAmber, "");
+    ui.nav_status = make_label(page, &moto_font_cn_16, kAmber, "");
     lv_obj_set_width(ui.nav_status, px(220));
     lv_obj_set_style_text_align(ui.nav_status, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(ui.nav_status, LV_ALIGN_TOP_MID, 0, px(16));
@@ -1681,15 +1894,15 @@ void create_navigation_page() {
                         LV_EVENT_DRAW_MAIN_END, nullptr);
 
     ui.nav_lifecycle_title = make_label(
-        ui.nav_lifecycle, &lv_font_montserrat_28, kWhite, "CONNECT PHONE");
+        ui.nav_lifecycle, &moto_font_cn_28, kWhite, "连接手机");
     lv_obj_set_width(ui.nav_lifecycle_title, px(310));
     lv_obj_set_style_text_align(ui.nav_lifecycle_title,
                                 LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_letter_space(ui.nav_lifecycle_title, px(2), 0);
+    lv_obj_set_style_text_letter_space(ui.nav_lifecycle_title, 0, 0);
     lv_obj_align(ui.nav_lifecycle_title, LV_ALIGN_TOP_MID, 0, px(231));
 
     ui.nav_lifecycle_subtitle = make_label(
-        ui.nav_lifecycle, &moto_font_nav_16, kSoft, "请打开手机应用");
+        ui.nav_lifecycle, &moto_font_cn_16, kSoft, "请打开手机应用");
     lv_obj_set_width(ui.nav_lifecycle_subtitle, px(280));
     lv_obj_set_style_text_align(ui.nav_lifecycle_subtitle,
                                 LV_TEXT_ALIGN_CENTER, 0);
@@ -1704,51 +1917,38 @@ void create_navigation_page() {
     ui.lifecycle_target = LifecycleVisual::PhoneOffline;
 }
 
-void create_speed_page() {
-    lv_obj_t *page = ui.pages[MOTO_UI_PAGE_SPEED];
-    lv_obj_t *title = make_label(page, &lv_font_montserrat_16, kQuiet, "SPEED");
-    lv_obj_set_style_text_letter_space(title, px(4), 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, px(48));
+void create_weather_page() {
+    lv_obj_t *page = ui.pages[MOTO_UI_PAGE_WEATHER];
 
-    ui.speed_arc = lv_arc_create(page);
-    lv_obj_set_size(ui.speed_arc, px(312), px(312));
-    lv_obj_center(ui.speed_arc);
-    lv_arc_set_rotation(ui.speed_arc, 138);
-    lv_arc_set_bg_angles(ui.speed_arc, 0, 264);
-    lv_arc_set_range(ui.speed_arc, 0, 160);
-    lv_obj_remove_style(ui.speed_arc, nullptr, LV_PART_KNOB);
-    lv_obj_clear_flag(ui.speed_arc, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_arc_width(ui.speed_arc, px(5), LV_PART_MAIN);
-    lv_obj_set_style_arc_color(ui.speed_arc, kGraphite, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(ui.speed_arc, px(7), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(ui.speed_arc, kIce, LV_PART_INDICATOR);
+    // City at the top, where the eye lands first when the page appears. CJK
+    // glyphs are already full-width, so the latin letter spacing used
+    // elsewhere would push the characters apart; keep it at zero.
+    ui.weather_city = make_label(page, &moto_font_cn_16, kQuiet, "--");
+    lv_obj_set_style_text_letter_space(ui.weather_city, 0, 0);
+    lv_obj_align(ui.weather_city, LV_ALIGN_TOP_MID, 0, px(48));
 
-    for(int i = 0; i < kSpeedTickCount; ++i) {
-        const double angle = (138.0 + i * (264.0 / (kSpeedTickCount - 1))) * kPi / 180.0;
-        const double inner = px(i % 2 == 0 ? 132.0 : 136.0);
-        ui.speed_tick_points[i][0] = {
-            static_cast<lv_value_precise_t>(px(180.0) + std::cos(angle) * px(142.0)),
-            static_cast<lv_value_precise_t>(px(180.0) + std::sin(angle) * px(142.0)),
-        };
-        ui.speed_tick_points[i][1] = {
-            static_cast<lv_value_precise_t>(px(180.0) + std::cos(angle) * inner),
-            static_cast<lv_value_precise_t>(px(180.0) + std::sin(angle) * inner),
-        };
-        ui.speed_ticks[i] = lv_line_create(page);
-        lv_obj_set_size(ui.speed_ticks[i], MOTO_UI_CANVAS_WIDTH,
-                        MOTO_UI_CANVAS_HEIGHT);
-        lv_line_set_points_mutable(ui.speed_ticks[i], ui.speed_tick_points[i], 2);
-        lv_obj_set_style_line_width(ui.speed_ticks[i], px(i % 2 == 0 ? 3 : 2), 0);
-        lv_obj_set_style_line_color(ui.speed_ticks[i], kGraphite, 0);
-    }
-    ui.speed_value = make_label(page, &lv_font_montserrat_48, kWhite, "72");
-    lv_obj_align(ui.speed_value, LV_ALIGN_CENTER, 0, px(-10));
-    lv_obj_t *unit = make_label(page, &lv_font_montserrat_20, kQuiet, "km/h");
-    lv_obj_set_style_text_letter_space(unit, px(2), 0);
-    lv_obj_align(unit, LV_ALIGN_CENTER, 0, px(45));
-    lv_obj_t *caption = make_label(page, &lv_font_montserrat_16, kQuiet, "LIVE SPEED");
-    lv_obj_set_style_text_letter_space(caption, px(2), 0);
-    lv_obj_align(caption, LV_ALIGN_BOTTOM_MID, 0, px(-49));
+    ui.weather_condition = make_label(page, &moto_font_cn_20, kAmber,
+                                      "--");
+    lv_obj_set_style_text_letter_space(ui.weather_condition, 0, 0);
+    lv_obj_align(ui.weather_condition, LV_ALIGN_CENTER, 0, px(-66));
+
+    // The temperature owns the centre at the same 48 px weight as the compass
+    // heading and the altitude readout, so all three instruments read alike.
+    ui.weather_temperature = make_label(page, &lv_font_montserrat_48, kWhite,
+                                        "--");
+    lv_obj_align(ui.weather_temperature, LV_ALIGN_CENTER, 0, px(0));
+
+    ui.weather_detail = make_label(page, &moto_font_cn_16, kQuiet,
+                                   "湿度 --  风力 --");
+    lv_obj_set_style_text_letter_space(ui.weather_detail, 0, 0);
+    lv_obj_align(ui.weather_detail, LV_ALIGN_CENTER, 0, px(58));
+
+    // Staleness lives at the bottom, far from the number, so a confident
+    // reading is never mistaken for a value that stopped updating hours ago.
+    ui.weather_status = make_label(page, &moto_font_cn_16, kQuiet,
+                                   "等待网络");
+    lv_obj_set_style_text_letter_space(ui.weather_status, 0, 0);
+    lv_obj_align(ui.weather_status, LV_ALIGN_BOTTOM_MID, 0, px(-49));
 }
 
 void create_compass_page() {
@@ -1801,7 +2001,7 @@ void create_compass_page() {
 
 void create_music_page() {
     lv_obj_t *page = ui.pages[MOTO_UI_PAGE_MUSIC];
-    ui.music_source = make_label(page, &lv_font_montserrat_16, kQuiet, "APPLE MUSIC");
+    ui.music_source = make_label(page, &moto_font_cn_16, kQuiet, "APPLE MUSIC");
     lv_obj_set_style_text_letter_space(ui.music_source, px(2), 0);
     lv_obj_align(ui.music_source, LV_ALIGN_TOP_MID, 0, px(37));
 
@@ -1822,18 +2022,20 @@ void create_music_page() {
     lv_obj_set_style_bg_opa(core, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(core, 0, 0);
 
-    ui.music_title = make_label(page, &lv_font_montserrat_20, kWhite, "NIGHT RIDE");
+    // Track titles and artist names arrive from the phone already localised, so
+    // they need the full CJK face rather than the Latin instrument fonts.
+    ui.music_title = make_label(page, &moto_font_cn_16, kWhite, "NIGHT RIDE");
     lv_obj_set_width(ui.music_title, px(260));
     lv_obj_set_style_text_align(ui.music_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(ui.music_title, LV_LABEL_LONG_DOT);
     lv_obj_align(ui.music_title, LV_ALIGN_TOP_MID, 0, px(190));
-    ui.music_artist = make_label(page, &lv_font_montserrat_16, kQuiet, "PHONE NOW PLAYING");
+    ui.music_artist = make_label(page, &moto_font_cn_16, kQuiet, "手机正在播放");
     lv_obj_set_width(ui.music_artist, px(260));
     lv_obj_set_style_text_align(ui.music_artist, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(ui.music_artist, LV_LABEL_LONG_DOT);
     lv_obj_align(ui.music_artist, LV_ALIGN_TOP_MID, 0, px(216));
 
-    static const char *labels[4] = {"<<", ">", ">>", "LIKE"};
+    static const char *labels[4] = {"<<", ">", ">>", "喜欢"};
     static const int positions[4][3] = {
         {72, 254, 54}, {153, 247, 62}, {234, 254, 54}, {147, 312, 66},
     };
@@ -1872,7 +2074,7 @@ void create_music_page() {
             ui.music_buttons[i], music_button_event, LV_EVENT_CLICKED,
             reinterpret_cast<void *>(static_cast<std::intptr_t>(i)));
         ui.music_button_labels[i] = make_label(
-            ui.music_buttons[i], i == 3 ? &lv_font_montserrat_16 : &lv_font_montserrat_20,
+            ui.music_buttons[i], i == 3 ? &moto_font_cn_16 : &lv_font_montserrat_20,
             i == 1 ? kBlack : kWhite, labels[i]);
         lv_obj_center(ui.music_button_labels[i]);
     }
@@ -1908,9 +2110,9 @@ void create_altitude_view() {
     lv_obj_remove_flag(ui.altitude_group, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(ui.altitude_group, LV_OBJ_FLAG_GESTURE_BUBBLE);
 
-    lv_obj_t *title = make_label(ui.altitude_group, &lv_font_montserrat_16,
-                                 kQuiet, "ALTITUDE");
-    lv_obj_set_style_text_letter_space(title, px(4), 0);
+    lv_obj_t *title = make_label(ui.altitude_group, &moto_font_cn_16,
+                                 kQuiet, "海拔");
+    lv_obj_set_style_text_letter_space(title, 0, 0);
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, px(48));
 
     ui.altitude_value = make_label(ui.altitude_group, &lv_font_montserrat_48,
@@ -1922,9 +2124,9 @@ void create_altitude_view() {
     lv_obj_set_style_text_letter_space(unit, px(2), 0);
     lv_obj_align(unit, LV_ALIGN_CENTER, 0, px(34));
 
-    ui.altitude_totals = make_label(ui.altitude_group, &lv_font_montserrat_16,
-                                    kQuiet, "ASC --   DESC --");
-    lv_obj_set_style_text_letter_space(ui.altitude_totals, px(1), 0);
+    ui.altitude_totals = make_label(ui.altitude_group, &moto_font_cn_16,
+                                    kQuiet, "上升 --  下降 --");
+    lv_obj_set_style_text_letter_space(ui.altitude_totals, 0, 0);
     lv_obj_align(ui.altitude_totals, LV_ALIGN_BOTTOM_MID, 0, px(-49));
 
     lv_obj_add_flag(ui.altitude_group, LV_OBJ_FLAG_HIDDEN);
@@ -1941,13 +2143,729 @@ void update_altitude_view(const moto_ui_state_t *state) {
     lv_label_set_text(ui.altitude_value, value);
     char totals[40];
     if(state->has_altitude) {
-        std::snprintf(totals, sizeof(totals), "ASC %u   DESC %u",
+        std::snprintf(totals, sizeof(totals), "上升 %u  下降 %u",
                       static_cast<unsigned>(state->ascent_m),
                       static_cast<unsigned>(state->descent_m));
     } else {
-        std::snprintf(totals, sizeof(totals), "ASC --   DESC --");
+        std::snprintf(totals, sizeof(totals), "上升 --  下降 --");
     }
     lv_label_set_text(ui.altitude_totals, totals);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Connection setup page                                                   */
+/* ---------------------------------------------------------------------- */
+
+// Row meanings inside the shared list widget. The radio outcome is never
+// encoded here; these only decide what a tap does.
+enum : std::uint8_t {
+    kRowOpenAp = 0,
+    kRowRescanWifi,
+    kRowForgetWifi,
+    /* The screen's own advertising entry: informative, not tappable. */
+    kRowLocalBle,
+    kRowBlePeer,
+    kRowRescanBle,
+    kRowBleDisconnect,
+};
+
+struct ConnectRowData {
+    const char *title = "";
+    const char *meta = "";
+    std::uint8_t action = kRowLocalBle;
+    std::uint8_t index = 0;
+};
+
+const char *signal_word(std::int8_t rssi) {
+    if(rssi >= -60) return "强";
+    if(rssi >= -75) return "中";
+    return "弱";
+}
+
+void connect_forward(moto_connect_action_t action, const char *ssid,
+                     const char *password) {
+    if(ui.connect_callback == nullptr) return;
+    ui.connect_callback(action, ssid, password, ui.connect_callback_context);
+}
+
+void connect_update_tabs() {
+    for(int i = 0; i < 2; ++i) {
+        if(ui.connect_tabs[i] == nullptr) continue;
+        const bool active = static_cast<int>(ui.connect_tab) == i;
+        lv_obj_set_style_bg_color(ui.connect_tabs[i],
+                                  active ? kWhite : kGraphite, 0);
+        lv_obj_set_style_bg_opa(ui.connect_tabs[i], LV_OPA_COVER, 0);
+        lv_obj_set_style_text_color(ui.connect_tab_labels[i],
+                                    active ? kBlack : kSoft, 0);
+    }
+}
+
+void connect_update_status() {
+    if(ui.connect_status == nullptr) return;
+    const bool wifi_tab = ui.connect_tab == 0;
+    const moto_ui_link_state_t state =
+        wifi_tab ? ui.connect_state.wifi_state : ui.connect_state.ble_state;
+    const char *text = wifi_tab ? ui.connect_wifi_detail : ui.connect_ble_detail;
+    lv_label_set_text(ui.connect_status,
+                      text != nullptr && text[0] != '\0' ? text : "--");
+    lv_color_t color = kQuiet;
+    if(state == MOTO_UI_LINK_READY) {
+        color = kGreen;
+    } else if(state == MOTO_UI_LINK_WORKING) {
+        color = kAmber;
+    } else if(state == MOTO_UI_LINK_FAILED) {
+        color = kRed;
+    }
+    lv_obj_set_style_text_color(ui.connect_status, color, 0);
+}
+
+// Rebuilds the row *text*, never the row objects: a scan result arrives every
+// few seconds and the render task must not churn LVGL allocations while the
+// frame timer is running.
+void connect_apply_rows() {
+    if(ui.connect_list == nullptr) return;
+
+    ConnectRowData rows[kConnectRowCapacity];
+    int count = 0;
+
+    if(ui.connect_tab == 0) {
+        for(int i = 0;
+            i < static_cast<int>(ui.wifi_list.count) && count < kConnectRowCapacity;
+            ++i) {
+            const moto_ui_wifi_entry_t &entry = ui.wifi_list.entries[i];
+            rows[count].title = entry.ssid;
+            rows[count].action = kRowOpenAp;
+            rows[count].index = static_cast<std::uint8_t>(i);
+            const bool joined =
+                ui.connect_state.wifi_state == MOTO_UI_LINK_READY &&
+                std::strcmp(ui.connect_ssid_text, entry.ssid) == 0;
+            if(joined) {
+                std::snprintf(ui.connect_row_meta_text[count],
+                              sizeof(ui.connect_row_meta_text[count]),
+                              "已连接");
+            } else {
+                std::snprintf(ui.connect_row_meta_text[count],
+                              sizeof(ui.connect_row_meta_text[count]),
+                              entry.secure ? "%s 锁" : "%s 开放",
+                              signal_word(entry.rssi));
+            }
+            rows[count].meta = ui.connect_row_meta_text[count];
+            ++count;
+        }
+        if(count < kConnectRowCapacity) {
+            // An empty list must still explain itself: the rescan row is the
+            // only tappable thing on the page at that point.
+            if(count == 0 && !ui.wifi_list.scanning) {
+                rows[count].title = "未发现网络 · 点此扫描";
+            } else {
+                rows[count].title = ui.wifi_list.scanning ? "正在扫描…" : "重新扫描";
+            }
+            rows[count].meta = "";
+            rows[count].action = kRowRescanWifi;
+            ++count;
+        }
+        // Offered whenever a name is known, not only while joined. The case
+        // that needs it most is the opposite one: the saved hotspot is gone
+        // (or off), so every boot burns its retry budget on a name that no
+        // longer exists, and hiding the button there left no way out.
+        if(count < kConnectRowCapacity && ui.connect_ssid_text[0] != '\0') {
+            rows[count].title =
+                ui.connect_state.wifi_state == MOTO_UI_LINK_READY
+                    ? "忘记此网络"
+                    : "忘记已保存的网络";
+            rows[count].meta = "";
+            rows[count].action = kRowForgetWifi;
+            ++count;
+        }
+    } else {
+        // The local entry doubles as the answer to "why can't my phone find
+        // it": it shows the advertisement name and whether a peer is attached.
+        std::snprintf(ui.connect_row_title_text[count],
+                      sizeof(ui.connect_row_title_text[count]), "%s",
+                      ui.connect_ble_name[0] != '\0' ? ui.connect_ble_name
+                                                     : "MOTO GPS");
+        std::snprintf(ui.connect_row_meta_text[count],
+                      sizeof(ui.connect_row_meta_text[count]), "%s",
+                      ui.connect_state.ble_state == MOTO_UI_LINK_READY
+                          ? "已连接"
+                          : "广播中");
+        rows[count].title = ui.connect_row_title_text[count];
+        rows[count].meta = ui.connect_row_meta_text[count];
+        rows[count].action = kRowLocalBle;
+        ++count;
+
+        for(int i = 0;
+            i < static_cast<int>(ui.ble_list.count) && count < kConnectRowCapacity;
+            ++i) {
+            const moto_ui_ble_entry_t &entry = ui.ble_list.entries[i];
+            rows[count].title = entry.name;
+            rows[count].action = kRowBlePeer;
+            std::snprintf(ui.connect_row_meta_text[count],
+                          sizeof(ui.connect_row_meta_text[count]), "%d",
+                          static_cast<int>(entry.rssi));
+            rows[count].meta = ui.connect_row_meta_text[count];
+            ++count;
+        }
+        if(count < kConnectRowCapacity) {
+            rows[count].title = ui.ble_list.scanning ? "正在扫描…" : "重新扫描";
+            rows[count].meta = "";
+            rows[count].action = kRowRescanBle;
+            ++count;
+        }
+        if(count < kConnectRowCapacity &&
+           ui.connect_state.ble_state == MOTO_UI_LINK_READY) {
+            rows[count].title = "断开手机";
+            rows[count].meta = "";
+            rows[count].action = kRowBleDisconnect;
+            ++count;
+        }
+    }
+
+    ui.connect_row_count = static_cast<std::uint8_t>(count);
+    const int step = px(kConnectRowHeight + kConnectRowGap);
+    for(int i = 0; i < kConnectRowCapacity; ++i) {
+        if(i >= count) {
+            if(ui.connect_rows[i] != nullptr) {
+                lv_obj_add_flag(ui.connect_rows[i], LV_OBJ_FLAG_HIDDEN);
+            }
+            continue;
+        }
+        lv_obj_remove_flag(ui.connect_rows[i], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_y(ui.connect_rows[i], i * step);
+        lv_label_set_text(ui.connect_row_title[i], rows[i].title);
+        lv_label_set_text(ui.connect_row_meta[i], rows[i].meta);
+        ui.connect_row_action[i] = rows[i].action;
+        ui.connect_row_index[i] = rows[i].index;
+        // Informational rows stay visible but drop the pressed affordance.
+        const bool tappable = rows[i].action == kRowOpenAp ||
+                              rows[i].action == kRowRescanWifi ||
+                              rows[i].action == kRowForgetWifi ||
+                              rows[i].action == kRowRescanBle ||
+                              rows[i].action == kRowBleDisconnect;
+        if(tappable) {
+            lv_obj_add_flag(ui.connect_rows[i], LV_OBJ_FLAG_CLICKABLE);
+        } else {
+            lv_obj_remove_flag(ui.connect_rows[i], LV_OBJ_FLAG_CLICKABLE);
+        }
+        lv_obj_set_style_bg_opa(ui.connect_rows[i],
+                                tappable ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    }
+}
+
+void keyboard_refresh_value() {
+    if(ui.keyboard_value == nullptr) return;
+    const std::size_t length = std::strlen(ui.passphrase);
+    if(ui.keyboard_caption != nullptr) {
+        if(length == 0) {
+            std::snprintf(ui.keyboard_caption_text,
+                          sizeof(ui.keyboard_caption_text), "输入密码");
+        } else {
+            std::snprintf(ui.keyboard_caption_text,
+                          sizeof(ui.keyboard_caption_text), "输入密码 · %u 位",
+                          static_cast<unsigned>(length));
+        }
+        lv_label_set_text(ui.keyboard_caption, ui.keyboard_caption_text);
+        // WPA needs at least eight characters; anything shorter can never join,
+        // so say it before the radio burns a handshake on it.
+        lv_obj_set_style_text_color(ui.keyboard_caption,
+                                    (length > 0 && length < 8) ? kRed : kQuiet, 0);
+    }
+    if(length == 0) {
+        lv_label_set_text(ui.keyboard_value, "输入密码");
+        lv_obj_set_style_text_color(ui.keyboard_value, kQuiet, 0);
+        return;
+    }
+    lv_obj_set_style_text_color(ui.keyboard_value, kAmber, 0);
+    // The circle has room for about eighteen glyphs; show the tail so the
+    // characters just typed are always the ones under the eye.
+    constexpr std::size_t kVisible = 18;
+    const char *shown = length > kVisible ? ui.passphrase + (length - kVisible)
+                                          : ui.passphrase;
+    lv_label_set_text(ui.keyboard_value, shown);
+}
+
+// Rebuild the labels of the existing key objects. Both panels are created
+// once; switching case or symbol page only rewrites the two-byte buffer each
+// key already owns, so the render task never allocates or deletes a widget.
+void keyboard_apply_layout() {
+    const bool alpha = ui.keyboard_mode <= 1;
+    const bool upper = ui.keyboard_mode == 1;
+    const bool symbol_page_b = ui.keyboard_mode == 3;
+
+    for(int i = 0; i < 2; ++i) {
+        if(ui.keyboard_panel[i] == nullptr) continue;
+        if((i == 0) == alpha) {
+            lv_obj_remove_flag(ui.keyboard_panel[i], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(ui.keyboard_panel[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    const int panel = alpha ? 0 : 1;
+    const char *const *rows =
+        alpha ? kAlphaRows : (symbol_page_b ? kSymbolRowsB : kSymbolRowsA);
+    for(int row = 0; row < kKeyRows; ++row) {
+        for(int column = 0; column < kKeyColumns; ++column) {
+            const int index =
+                ui.panel_key_base[panel] + row * kKeyColumns + column;
+            if(index >= static_cast<int>(ui.key_count)) continue;
+            ConnectKey &key = ui.keys[index];
+            if(key.action != kKeyInsert || key.text == nullptr) continue;
+            char value = rows[row][column];
+            if(alpha && upper && value >= 'a' && value <= 'z') {
+                value = static_cast<char>(
+                    std::toupper(static_cast<unsigned char>(value)));
+            }
+            key.text[0] = value;
+            key.text[1] = '\0';
+            // text and label are changed together, never one without the other.
+            lv_label_set_text(key.label, key.text);
+        }
+    }
+
+    for(int i = 0; i < 2; ++i) {
+        const int index = ui.shift_key_index[i];
+        if(index >= static_cast<int>(ui.key_count)) continue;
+        const char *label = i == 0 ? (upper ? "小写" : "大写")
+                                   : (symbol_page_b ? "符号" : "符号2");
+        lv_label_set_text(ui.keys[index].label, label);
+    }
+}
+
+void keyboard_set_mode(std::uint8_t mode) {
+    ui.keyboard_mode = mode;
+    keyboard_apply_layout();
+}
+
+void keyboard_close() {
+    if(ui.keyboard == nullptr) return;
+    lv_obj_add_flag(ui.keyboard, LV_OBJ_FLAG_HIDDEN);
+    ui.passphrase[0] = '\0';
+    ui.pending_ssid[0] = '\0';
+    reveal_page_dots();
+}
+
+void keyboard_open(const char *ssid) {
+    if(ui.keyboard == nullptr) return;
+    std::snprintf(ui.pending_ssid, sizeof(ui.pending_ssid), "%s",
+                  ssid != nullptr ? ssid : "");
+    ui.passphrase[0] = '\0';
+    lv_label_set_text(ui.keyboard_ssid, ui.pending_ssid);
+    keyboard_refresh_value();
+    keyboard_set_mode(0);
+    lv_obj_remove_flag(ui.keyboard, LV_OBJ_FLAG_HIDDEN);
+    // The page dots sit above the overlay in z-order; hiding them keeps the
+    // keyboard uncluttered for the whole time it is open.
+    hide_page_dots(nullptr);
+}
+
+void keyboard_submit() {
+    moto_connect_action_t action = MOTO_CONNECT_WIFI_CONNECT;
+    const char *ssid = ui.pending_ssid;
+    const char *password = ui.passphrase;
+    // WPA passphrases run from eight to sixty-three characters. A shorter one
+    // cannot possibly join, so refuse it here: sending it would cost a full
+    // four-way handshake and one unit of the retry budget, and the failure
+    // would surface as "authentication failed", pointing the rider at the
+    // wrong thing. The caption stays red until the next keystroke rebuilds it.
+    const std::size_t typed = std::strlen(ui.passphrase);
+    if(typed < 8) {
+        if(ui.keyboard_caption != nullptr) {
+            std::snprintf(ui.keyboard_caption_text,
+                          sizeof(ui.keyboard_caption_text), "密码不足 8 位");
+            lv_label_set_text(ui.keyboard_caption, ui.keyboard_caption_text);
+            lv_obj_set_style_text_color(ui.keyboard_caption, kRed, 0);
+        }
+        return;
+    }
+    // Copy both out of the overlay state before it is cleared.
+    char ssid_copy[MOTO_UI_WIFI_SSID_CAPACITY];
+    char password_copy[MOTO_UI_PASSPHRASE_CAPACITY];
+    std::snprintf(ssid_copy, sizeof(ssid_copy), "%s", ssid);
+    std::snprintf(password_copy, sizeof(password_copy), "%s", password);
+    keyboard_close();
+    if(ui.connect_status != nullptr) {
+        lv_label_set_text(ui.connect_status, "正在连接…");
+        lv_obj_set_style_text_color(ui.connect_status, kAmber, 0);
+    }
+    connect_forward(action, ssid_copy, password_copy);
+}
+
+void keyboard_key_event(lv_event_t *event) {
+    const auto index = static_cast<int>(
+        reinterpret_cast<std::intptr_t>(lv_event_get_user_data(event)));
+    if(index < 0 || index >= static_cast<int>(ui.key_count)) return;
+    const ConnectKey &key = ui.keys[index];
+    switch(key.action) {
+        case kKeyInsert: {
+            const std::size_t length = std::strlen(ui.passphrase);
+            if(length + 1 < sizeof(ui.passphrase)) {
+                ui.passphrase[length] = key.text != nullptr ? key.text[0] : '\0';
+                ui.passphrase[length + 1] = '\0';
+            }
+            break;
+        }
+        case kKeyCancel:
+            keyboard_close();
+            return;
+        case kKeyMode:
+            // Alpha <-> symbols. Returning from symbols always starts lowercase.
+            keyboard_set_mode(ui.keyboard_mode <= 1 ? 2 : 0);
+            return;
+        case kKeyShift:
+            // Alpha: lower <-> upper. Symbols: set A <-> set B.
+            if(ui.keyboard_mode == 0) keyboard_set_mode(1);
+            else if(ui.keyboard_mode == 1) keyboard_set_mode(0);
+            else if(ui.keyboard_mode == 2) keyboard_set_mode(3);
+            else keyboard_set_mode(2);
+            return;
+        case kKeySpace: {
+            const std::size_t length = std::strlen(ui.passphrase);
+            if(length + 1 < sizeof(ui.passphrase)) {
+                ui.passphrase[length] = ' ';
+                ui.passphrase[length + 1] = '\0';
+            }
+            break;
+        }
+        case kKeyBackspace: {
+            const std::size_t length = std::strlen(ui.passphrase);
+            if(length > 0) ui.passphrase[length - 1] = '\0';
+            break;
+        }
+        case kKeyClear:
+            ui.passphrase[0] = '\0';
+            break;
+        case kKeySubmit:
+            keyboard_submit();
+            return;
+        default:
+            break;
+    }
+    keyboard_refresh_value();
+}
+
+void connect_row_event(lv_event_t *event) {
+    const auto index = static_cast<int>(
+        reinterpret_cast<std::intptr_t>(lv_event_get_user_data(event)));
+    if(index < 0 || index >= static_cast<int>(ui.connect_row_count)) return;
+
+    switch(ui.connect_row_action[index]) {
+        case kRowOpenAp: {
+            const auto entry = ui.connect_row_index[index];
+            if(entry < ui.wifi_list.count) {
+                const moto_ui_wifi_entry_t &ap = ui.wifi_list.entries[entry];
+                if(ap.secure == 0) {
+                    // No passphrase to type: join straight away. Bouncing an
+                    // open network through the keyboard was the one step that
+                    // made "tap anything in range" feel broken.
+                    if(ui.connect_status != nullptr) {
+                        lv_label_set_text(ui.connect_status, "正在连接…");
+                        lv_obj_set_style_text_color(ui.connect_status, kAmber, 0);
+                    }
+                    connect_forward(MOTO_CONNECT_WIFI_CONNECT, ap.ssid, "");
+                } else {
+                    keyboard_open(ap.ssid);
+                }
+            }
+            break;
+        }
+        case kRowRescanWifi:
+            connect_forward(MOTO_CONNECT_SCAN_WIFI, nullptr, nullptr);
+            break;
+        case kRowForgetWifi:
+            connect_forward(MOTO_CONNECT_WIFI_FORGET, nullptr, nullptr);
+            break;
+        case kRowRescanBle:
+            connect_forward(MOTO_CONNECT_SCAN_BLE, nullptr, nullptr);
+            break;
+        case kRowBleDisconnect:
+            connect_forward(MOTO_CONNECT_BLE_DISCONNECT, nullptr, nullptr);
+            break;
+        default:
+            // A scanned advertiser or the local advertising entry: nothing to
+            // do, and the iPhone cannot be connected from this side anyway.
+            break;
+    }
+}
+
+void connect_tab_event(lv_event_t *event) {
+    const auto index = static_cast<int>(
+        reinterpret_cast<std::intptr_t>(lv_event_get_user_data(event)));
+    if(index < 0 || index > 1) return;
+    ui.connect_tab = static_cast<std::uint8_t>(index);
+    connect_update_tabs();
+    connect_apply_rows();
+    connect_update_status();
+}
+
+void add_key(lv_obj_t *parent, int x, int y, int width, int height,
+             const char *text, std::uint8_t action) {
+    if(ui.key_count >= kKeysPerPanel * 2) return;
+    ConnectKey &key = ui.keys[ui.key_count];
+    key.button = lv_button_create(parent);
+    lv_obj_set_size(key.button, px(width), px(height));
+    lv_obj_set_pos(key.button, px(x), px(y));
+    lv_obj_set_style_radius(key.button, px(8), 0);
+    lv_obj_set_style_bg_color(key.button,
+                              action == kKeyInsert ? kGraphite : kSoft, 0);
+    lv_obj_set_style_bg_opa(key.button, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(key.button, 0, 0);
+    lv_obj_set_style_shadow_width(key.button, 0, 0);
+    lv_obj_set_style_bg_color(key.button, kWhite, LV_STATE_PRESSED);
+
+    if(action == kKeyInsert && text != nullptr) {
+        ui.key_text[ui.key_count][0] = text[0];
+        ui.key_text[ui.key_count][1] = '\0';
+        key.text = ui.key_text[ui.key_count];
+    } else {
+        key.text = nullptr;
+    }
+    key.action = action;
+
+    key.label = make_label(key.button, &moto_font_cn_16,
+                           action == kKeyInsert ? kWhite : kBlack,
+                           text != nullptr ? text : "");
+    lv_obj_set_style_text_letter_space(key.label, 0, 0);
+    lv_obj_center(key.label);
+
+    // PRESSED, not CLICKED: LVGL only fires CLICKED when the finger lifts on
+    // the very same object within ten pixels of where it landed. On a 466 px
+    // circle a ten-column QWERTY gives each key about thirty-five physical
+    // pixels, far narrower than a fingertip, so a normal tap drifts off the key
+    // and the whole press is discarded. Typing thirteen characters then lost
+    // four of them, which reached the router as a nine-character passphrase and
+    // failed as reason 15. Pressing on contact matches how phone keyboards
+    // behave and makes every deliberate touch count exactly once.
+    lv_obj_add_event_cb(key.button, keyboard_key_event, LV_EVENT_PRESSED,
+                        reinterpret_cast<void *>(
+                            static_cast<std::intptr_t>(ui.key_count)));
+    ++ui.key_count;
+}
+
+void build_key_panel(lv_obj_t *panel, int panel_index,
+                     const char *const rows[kKeyRows], bool numeric) {
+    ui.panel_key_base[panel_index] = ui.key_count;
+    // Wider and taller than before: thirty-one logical pixels is about forty
+    // physical ones on this panel, which is the first size a fingertip can
+    // actually hit without clipping a neighbour. Ten columns of 31 plus nine
+    // gaps of 2 still fit the 360 px canvas with room on both sides.
+    constexpr int kKeyWidth = 31;
+    constexpr int kKeyHeight = 36;
+    constexpr int kKeyGap = 2;
+    constexpr int kKeyRowGap = 4;
+    constexpr int kRowWidth = kKeyColumns * kKeyWidth +
+                              (kKeyColumns - 1) * kKeyGap;
+    constexpr int kLeft = (360 - kRowWidth) / 2;
+
+    for(int row = 0; row < kKeyRows; ++row) {
+        const char *characters = rows[row];
+        for(int column = 0; column < kKeyColumns; ++column) {
+            const char character = characters[column];
+            if(character == '\0') break;
+            char single[2] = {character, '\0'};
+            add_key(panel, kLeft + column * (kKeyWidth + kKeyGap),
+                    row * (kKeyHeight + kKeyRowGap), kKeyWidth, kKeyHeight,
+                    single, kKeyInsert);
+        }
+    }
+
+    // The command row closes the keyboard: leave, switch layout, Shift,
+    // clear, backspace and submit. Six equal keys still fit the 360 px canvas.
+    // Clear took the place of Space: a WPA passphrase almost never contains a
+    // space, while a slip onto a neighbouring key is common at this key size,
+    // and backspacing one character at a time leaves the buffer misaligned in
+    // ways the eye cannot catch. One tap returns to empty and can be retyped
+    // from the start.
+    static const char *const kLabels[6] = {"取消", "ABC", "大写",
+                                           "清空", "退格", "连接"};
+    constexpr int kCommandWidth = 54;
+    constexpr int kCommandGap = 4;
+    constexpr int kCommandLeft =
+        (360 - (6 * kCommandWidth + 5 * kCommandGap)) / 2;
+    constexpr int kCommandY = kKeyRows * (kKeyHeight + kKeyRowGap) + 8;
+    constexpr std::uint8_t kActions[6] = {kKeyCancel, kKeyMode, kKeyShift,
+                                          kKeyClear, kKeyBackspace, kKeySubmit};
+    for(int i = 0; i < 6; ++i) {
+        const char *label = kLabels[i];
+        if(i == 1) label = numeric ? "ABC" : "123";
+        if(i == 2) label = numeric ? "符号2" : "大写";
+        const int index = ui.key_count;
+        add_key(panel, kCommandLeft + i * (kCommandWidth + kCommandGap),
+                kCommandY, kCommandWidth, kKeyHeight, label, kActions[i]);
+        if(kActions[i] == kKeyShift) ui.shift_key_index[panel_index] = index;
+    }
+}
+
+void create_keyboard(lv_obj_t *page) {
+    ui.keyboard = lv_obj_create(page);
+    lv_obj_remove_style_all(ui.keyboard);
+    lv_obj_set_size(ui.keyboard, MOTO_UI_CANVAS_WIDTH, MOTO_UI_CANVAS_HEIGHT);
+    lv_obj_set_pos(ui.keyboard, 0, 0);
+    lv_obj_remove_flag(ui.keyboard, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(ui.keyboard, kBlack, 0);
+    lv_obj_set_style_bg_opa(ui.keyboard, LV_OPA_COVER, 0);
+    lv_obj_add_flag(ui.keyboard, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(ui.keyboard, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *caption = make_label(ui.keyboard, &moto_font_cn_16, kQuiet,
+                                   "输入密码");
+    lv_obj_set_style_text_letter_space(caption, 0, 0);
+    lv_obj_align(caption, LV_ALIGN_TOP_MID, 0, px(24));
+    ui.keyboard_caption = caption;
+
+    ui.keyboard_ssid = make_label(ui.keyboard, &moto_font_cn_16, kWhite, "");
+    lv_obj_set_style_text_letter_space(ui.keyboard_ssid, 0, 0);
+    lv_obj_set_width(ui.keyboard_ssid, px(260));
+    lv_obj_set_style_text_align(ui.keyboard_ssid, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(ui.keyboard_ssid, LV_LABEL_LONG_DOT);
+    lv_obj_align(ui.keyboard_ssid, LV_ALIGN_TOP_MID, 0, px(46));
+
+    ui.keyboard_value = make_label(ui.keyboard, &moto_font_cn_16, kQuiet,
+                                   "输入密码");
+    lv_obj_set_style_text_letter_space(ui.keyboard_value, 0, 0);
+    lv_obj_set_width(ui.keyboard_value, px(260));
+    lv_obj_set_style_text_align(ui.keyboard_value, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(ui.keyboard_value, LV_LABEL_LONG_CLIP);
+    lv_obj_align(ui.keyboard_value, LV_ALIGN_TOP_MID, 0, px(74));
+
+    for(int i = 0; i < 2; ++i) {
+        ui.keyboard_panel[i] = lv_obj_create(ui.keyboard);
+        lv_obj_remove_style_all(ui.keyboard_panel[i]);
+        lv_obj_set_size(ui.keyboard_panel[i], MOTO_UI_CANVAS_WIDTH,
+                        px(172));
+        lv_obj_set_pos(ui.keyboard_panel[i], 0, px(100));
+        lv_obj_remove_flag(ui.keyboard_panel[i], LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(ui.keyboard_panel[i], LV_OBJ_FLAG_CLICKABLE);
+        build_key_panel(ui.keyboard_panel[i], i,
+                        i == 0 ? kAlphaRows : kSymbolRowsA, i != 0);
+        if(i != 0) lv_obj_add_flag(ui.keyboard_panel[i], LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void create_connect_page() {
+    lv_obj_t *page = ui.pages[MOTO_UI_PAGE_CONNECT];
+
+    lv_obj_t *title = make_label(page, &moto_font_cn_16, kQuiet, "连接");
+    lv_obj_set_style_text_letter_space(title, 0, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, px(28));
+
+    ui.connect_status = make_label(page, &moto_font_cn_16, kAmber, "选择网络");
+    lv_obj_set_style_text_letter_space(ui.connect_status, 0, 0);
+    lv_obj_set_width(ui.connect_status, px(272));
+    lv_obj_set_style_text_align(ui.connect_status, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(ui.connect_status, LV_LABEL_LONG_DOT);
+    lv_obj_align(ui.connect_status, LV_ALIGN_TOP_MID, 0, px(52));
+
+    static const char *const kTabNames[2] = {"WiFi", "蓝牙"};
+    constexpr int kTabWidth = 70;
+    constexpr int kTabGap = 6;
+    constexpr int kTabLeft = (360 - (2 * kTabWidth + kTabGap)) / 2;
+    for(int i = 0; i < 2; ++i) {
+        ui.connect_tabs[i] = lv_button_create(page);
+        lv_obj_set_size(ui.connect_tabs[i], px(kTabWidth), px(28));
+        lv_obj_set_pos(ui.connect_tabs[i],
+                       px(kTabLeft + i * (kTabWidth + kTabGap)), px(78));
+        lv_obj_set_style_radius(ui.connect_tabs[i], px(14), 0);
+        lv_obj_set_style_border_width(ui.connect_tabs[i], 0, 0);
+        lv_obj_set_style_shadow_width(ui.connect_tabs[i], 0, 0);
+        lv_obj_set_style_pad_all(ui.connect_tabs[i], 0, 0);
+        ui.connect_tab_labels[i] =
+            make_label(ui.connect_tabs[i], &moto_font_cn_16, kSoft,
+                       kTabNames[i]);
+        lv_obj_set_style_text_letter_space(ui.connect_tab_labels[i], 0, 0);
+        lv_obj_center(ui.connect_tab_labels[i]);
+        lv_obj_add_event_cb(ui.connect_tabs[i], connect_tab_event,
+                            LV_EVENT_CLICKED,
+                            reinterpret_cast<void *>(
+                                static_cast<std::intptr_t>(i)));
+    }
+
+    // Vertical scroll only: a horizontal drag inside the list must not be
+    // mistaken for a page swipe, and a vertical drag must not turn the page.
+    ui.connect_list = lv_obj_create(page);
+    lv_obj_remove_style_all(ui.connect_list);
+    lv_obj_set_size(ui.connect_list, px(280), px(176));
+    lv_obj_set_pos(ui.connect_list, px(40), px(114));
+    lv_obj_add_flag(ui.connect_list, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(ui.connect_list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(ui.connect_list, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_style_pad_all(ui.connect_list, 0, 0);
+
+    for(int i = 0; i < kConnectRowCapacity; ++i) {
+        lv_obj_t *row = lv_button_create(ui.connect_list);
+        lv_obj_set_size(row, px(244), px(kConnectRowHeight));
+        lv_obj_set_pos(row, px(18), 0);
+        lv_obj_set_style_radius(row, px(12), 0);
+        lv_obj_set_style_bg_color(row, kGraphite, 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_shadow_width(row, 0, 0);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+        ui.connect_rows[i] = row;
+
+        ui.connect_row_title[i] = make_label(row, &moto_font_cn_16, kWhite, "");
+        lv_obj_set_style_text_letter_space(ui.connect_row_title[i], 0, 0);
+        lv_obj_set_width(ui.connect_row_title[i], px(150));
+        lv_label_set_long_mode(ui.connect_row_title[i], LV_LABEL_LONG_DOT);
+        lv_obj_align(ui.connect_row_title[i], LV_ALIGN_LEFT_MID, px(12), 0);
+
+        ui.connect_row_meta[i] = make_label(row, &moto_font_cn_16, kQuiet, "");
+        lv_obj_set_style_text_letter_space(ui.connect_row_meta[i], 0, 0);
+        lv_obj_set_width(ui.connect_row_meta[i], px(64));
+        lv_obj_set_style_text_align(ui.connect_row_meta[i],
+                                    LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_align(ui.connect_row_meta[i], LV_ALIGN_RIGHT_MID, px(-10), 0);
+
+        lv_obj_add_event_cb(row, connect_row_event, LV_EVENT_CLICKED,
+                            reinterpret_cast<void *>(
+                                static_cast<std::intptr_t>(i)));
+    }
+
+    create_keyboard(page);
+    connect_update_tabs();
+    connect_update_status();
+    connect_apply_rows();
+}
+
+extern "C" void moto_nav_ui_set_connect_callback(
+    moto_connect_callback_t callback, void *context) {
+    ui.connect_callback = callback;
+    ui.connect_callback_context = context;
+}
+
+extern "C" void moto_nav_ui_set_wifi_link(moto_ui_link_state_t state,
+                                          const char *ssid,
+                                          const char *detail) {
+    copy_text(ui.connect_ssid_text, sizeof(ui.connect_ssid_text), ssid, "");
+    copy_text(ui.connect_wifi_detail, sizeof(ui.connect_wifi_detail), detail,
+              "");
+    ui.connect_state.wifi_state = state;
+    connect_update_status();
+    if(ui.connect_tab == 0) connect_apply_rows();
+}
+
+extern "C" void moto_nav_ui_set_ble_link(moto_ui_link_state_t state,
+                                         const char *name,
+                                         const char *detail) {
+    copy_text(ui.connect_ble_name, sizeof(ui.connect_ble_name), name,
+              "MOTO GPS");
+    copy_text(ui.connect_ble_detail, sizeof(ui.connect_ble_detail), detail, "");
+    ui.connect_state.ble_state = state;
+    connect_update_status();
+    if(ui.connect_tab == 1) connect_apply_rows();
+}
+
+extern "C" void moto_nav_ui_set_wifi_list(const moto_ui_wifi_list_t *list) {
+    if(list == nullptr) return;
+    ui.wifi_list = *list;
+    if(ui.connect_tab == 0) connect_apply_rows();
+}
+
+extern "C" void moto_nav_ui_set_ble_list(const moto_ui_ble_list_t *list) {
+    if(list == nullptr) return;
+    ui.ble_list = *list;
+    if(ui.connect_tab == 1) connect_apply_rows();
 }
 
 void set_boot_content_opacity(void *object, int32_t opacity) {
@@ -2068,10 +2986,10 @@ extern "C" void moto_nav_ui_show_power_off_screen(void) {
     lv_obj_set_style_text_outline_stroke_opa(brand, LV_OPA_COVER, 0);
     lv_obj_align(brand, LV_ALIGN_CENTER, 0, px(-18));
 
-    lv_obj_t *status = make_label(ui.screen, &lv_font_montserrat_16,
+    lv_obj_t *status = make_label(ui.screen, &moto_font_cn_16,
                                   LV_COLOR_MAKE(0xFF, 0xFF, 0xFF),
-                                  "POWER OFF");
-    lv_obj_set_style_text_letter_space(status, px(4), 0);
+                                  "关机中");
+    lv_obj_set_style_text_letter_space(status, 0, 0);
     lv_obj_align(status, LV_ALIGN_CENTER, 0, px(35));
 }
 
@@ -2088,10 +3006,11 @@ extern "C" void moto_nav_ui_create(void) {
         lv_obj_add_flag(ui.pages[i], LV_OBJ_FLAG_GESTURE_BUBBLE);
     }
     create_navigation_page();
-    create_speed_page();
+    create_weather_page();
     create_compass_page();
     create_music_page();
     create_altitude_view();
+    create_connect_page();
     create_page_dots();
     // Press events are delivered to the topmost object under the finger, not
     // necessarily to its page. Register once across the finished tree so any
@@ -2099,7 +3018,7 @@ extern "C" void moto_nav_ui_create(void) {
     install_interaction_wake(ui.screen);
 
     moto_music_state_t initial_music = {
-        "APPLE MUSIC", "NIGHT RIDE", "PHONE NOW PLAYING", 1, 1, 0, 0,
+        "APPLE MUSIC", "夜骑", "手机正在播放", 1, 1, 0, 0,
     };
     moto_nav_ui_set_music_state(&initial_music);
 
@@ -2114,7 +3033,10 @@ extern "C" void moto_nav_ui_create(void) {
 
 extern "C" void moto_nav_ui_set_state(const moto_ui_state_t *state) {
     if(state == nullptr || ui.screen == nullptr) return;
-    show_page(state->page);
+    // The connection page is local to the screen: navigation snapshots arrive
+    // many times a second and must not pull the rider out of a scan or a
+    // half-typed passphrase. Leaving it stays a deliberate swipe.
+    if(ui.page != MOTO_UI_PAGE_CONNECT) show_page(state->page);
     // The fourth page shows the altitude instrument when the phone reports a
     // reading, and falls back to the music player otherwise.
     set_altitude_mode(state->has_altitude != 0);
@@ -2123,11 +3045,16 @@ extern "C" void moto_nav_ui_set_state(const moto_ui_state_t *state) {
     // correct while avoiding three full page redraws per navigation update.
     switch(ui.page) {
         case MOTO_UI_PAGE_NAVIGATION: update_navigation(state); break;
-        case MOTO_UI_PAGE_SPEED: update_speedometer(state); break;
+        // The weather page is driven by moto_nav_ui_set_weather_state, not by
+        // the navigation snapshot, so a page change must not clobber it.
+        case MOTO_UI_PAGE_WEATHER: break;
         case MOTO_UI_PAGE_COMPASS: update_compass(state); break;
         case MOTO_UI_PAGE_MUSIC:
             if(ui.altitude_mode) update_altitude_view(state);
             break;
+        // The connection page is fed by the network module, not by navigation
+        // snapshots, so a page change must leave it untouched.
+        case MOTO_UI_PAGE_CONNECT: break;
         case MOTO_UI_PAGE_COUNT: break;
     }
 }
@@ -2204,7 +3131,7 @@ extern "C" void moto_nav_ui_set_music_state(const moto_music_state_t *state) {
     if(state == nullptr || ui.screen == nullptr) return;
     ui.music = *state;
     copy_text(ui.music_source_text, sizeof(ui.music_source_text),
-              state->source_name, "PHONE MEDIA");
+              state->source_name, "手机媒体");
     copy_text(ui.music_title_text, sizeof(ui.music_title_text),
               state->track_title, "--");
     copy_text(ui.music_artist_text, sizeof(ui.music_artist_text),
@@ -2223,6 +3150,12 @@ extern "C" void moto_nav_ui_set_music_page_enabled(uint8_t enabled) {
         show_page(MOTO_UI_PAGE_NAVIGATION, true);
     }
     update_page_dots();
+}
+
+extern "C" void moto_nav_ui_set_weather_state(
+    const moto_weather_state_t *state) {
+    if(state == nullptr || ui.screen == nullptr) return;
+    update_weather(state);
 }
 
 extern "C" void moto_nav_ui_set_altitude_page_enabled(uint8_t enabled) {

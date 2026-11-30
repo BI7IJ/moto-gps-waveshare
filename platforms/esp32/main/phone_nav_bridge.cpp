@@ -11,6 +11,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "moto_nav_ui.h"
+#include "task_psram.h"
 
 namespace {
 constexpr char kTag[] = "phone_nav";
@@ -221,7 +222,11 @@ moto::nav::DisplayPage map_page(moto::ble::DisplayPage page) {
 
 moto::ble::DisplayPage map_page(moto_ui_page_t page) {
   switch (page) {
-    case MOTO_UI_PAGE_SPEED: return moto::ble::DisplayPage::Speed;
+    // DisplayPage is on the wire and the shipped phone build only knows
+    // Navigation/Speed/Compass/Music. The weather page took over the second
+    // slot, so it reports as Speed and the round trip stays stable without a
+    // protocol bump or an App rebuild.
+    case MOTO_UI_PAGE_WEATHER: return moto::ble::DisplayPage::Speed;
     case MOTO_UI_PAGE_COMPASS: return moto::ble::DisplayPage::Compass;
     case MOTO_UI_PAGE_MUSIC: return moto::ble::DisplayPage::Music;
     case MOTO_UI_PAGE_NAVIGATION:
@@ -299,8 +304,8 @@ bool PhoneNavBridge::start_renderer() {
     return true;
   }
   TaskHandle_t created = nullptr;
-  if (xTaskCreate(render_task, "moto_ui_render", 8'192, this, 2,
-                  &created) != pdPASS) {
+  if (create_task_in_psram(render_task, "moto_ui_render", 8'192, this, 2,
+                           &created) == nullptr) {
     ESP_LOGE(kTag, "could not start coalescing UI renderer");
     return false;
   }
@@ -1036,6 +1041,16 @@ void PhoneNavBridge::run_renderer() {
 #endif
 
 void PhoneNavBridge::page_changed(moto_ui_page_t page, void* context) {
+  // Always switch the local UI first. moto_nav_ui_set_state() deliberately
+  // skips show_page while the current page is MOTO_UI_PAGE_CONNECT, so relying
+  // on the snapshot/present path alone would trap the rider on that page.
+  // moto_nav_ui_set_page() calls show_page directly and is not guarded.
+  moto_nav_ui_set_page(page);
+  // The connection page exists only on the round screen. DisplayPage has no
+  // value for it, so it must not be forwarded to the phone via send_page_command.
+  if (page == MOTO_UI_PAGE_CONNECT) {
+    return;
+  }
   auto* self = static_cast<PhoneNavBridge*>(context);
   {
     const std::lock_guard<std::mutex> lock(self->state_mutex_);

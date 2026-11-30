@@ -55,9 +55,16 @@ typedef enum {
 
 typedef enum {
     MOTO_UI_PAGE_NAVIGATION = 0,
-    MOTO_UI_PAGE_SPEED,
+    /* Weather takes the second slot, which the standalone speedometer used to
+       occupy. The live speed is still rendered on the compass page, so nothing
+       was lost; the page order is now the order a rider actually consults. */
+    MOTO_UI_PAGE_WEATHER,
     MOTO_UI_PAGE_COMPASS,
     MOTO_UI_PAGE_MUSIC,
+    /* On-device network setup. The page lists nearby WiFi access points, takes
+       the passphrase on a built-in keyboard, and mirrors the BLE link state so
+       a rider never has to open the phone to find out why nothing connects. */
+    MOTO_UI_PAGE_CONNECT,
     MOTO_UI_PAGE_COUNT,
 } moto_ui_page_t;
 
@@ -151,6 +158,24 @@ typedef struct {
     const char *next_road_name;
 } moto_ui_state_t;
 
+typedef struct {
+    /* 0 until a live reading has been received; the page then renders "--"
+       rather than inventing a temperature. */
+    uint8_t valid;
+    /* 0 when the last fetch failed or WiFi is down. The page keeps the last
+       good reading visible and only the staleness line changes. */
+    uint8_t online;
+    int16_t temperature_c;
+    uint16_t humidity_percent;
+    uint8_t wind_power;
+    /* Minutes since the last successful fetch, saturating at 255. */
+    uint8_t age_minutes;
+    const char *city;
+    const char *condition;
+    const char *wind_direction;
+    const char *status;
+} moto_weather_state_t;
+
 void moto_nav_ui_create(void);
 /** Draw the monochrome power-on wordmark before the full UI is created. */
 void moto_nav_ui_show_boot_screen(void);
@@ -170,6 +195,95 @@ void moto_nav_ui_set_page_change_callback(
     void *context);
 void moto_nav_ui_set_music_state(const moto_music_state_t *state);
 void moto_nav_ui_set_music_page_enabled(uint8_t enabled);
+
+/**
+ * Feed the weather page. The caller owns the strings, which are copied into
+ * the LVGL labels, so a stack buffer is fine. Passing NULL is a no-op; pass a
+ * zeroed state with valid = 0 to show the "--" waiting layout.
+ */
+void moto_nav_ui_set_weather_state(const moto_weather_state_t *state);
+
+/* ------------------------------------------------------------------------- */
+/* On-device connection setup (page 5)                                        */
+/* ------------------------------------------------------------------------- */
+
+#define MOTO_UI_WIFI_SSID_CAPACITY 33
+#define MOTO_UI_BLE_NAME_CAPACITY 24
+#define MOTO_UI_WIFI_LIST_CAPACITY 10
+#define MOTO_UI_BLE_LIST_CAPACITY 8
+#define MOTO_UI_PASSPHRASE_CAPACITY 64
+
+typedef enum {
+    MOTO_UI_LINK_IDLE = 0,
+    /* A scan or an association attempt is in flight. */
+    MOTO_UI_LINK_WORKING,
+    MOTO_UI_LINK_READY,
+    MOTO_UI_LINK_FAILED,
+} moto_ui_link_state_t;
+
+typedef struct {
+    char ssid[MOTO_UI_WIFI_SSID_CAPACITY];
+    int8_t rssi;
+    uint8_t secure;
+} moto_ui_wifi_entry_t;
+
+typedef struct {
+    uint8_t scanning;
+    uint8_t count;
+    moto_ui_wifi_entry_t entries[MOTO_UI_WIFI_LIST_CAPACITY];
+} moto_ui_wifi_list_t;
+
+typedef struct {
+    char name[MOTO_UI_BLE_NAME_CAPACITY];
+    int8_t rssi;
+} moto_ui_ble_entry_t;
+
+typedef struct {
+    uint8_t scanning;
+    uint8_t count;
+    moto_ui_ble_entry_t entries[MOTO_UI_BLE_LIST_CAPACITY];
+} moto_ui_ble_list_t;
+
+/**
+ * The page renders one status line, refreshed from two owners: the ESP32
+ * network module (WiFi) and the BLE transport. See the two setters below.
+ */
+
+typedef enum {
+    /* Scan for access points; ssid and password are NULL. */
+    MOTO_CONNECT_SCAN_WIFI = 0,
+    /* Join the network in ssid using password (may be an empty string). */
+    MOTO_CONNECT_WIFI_CONNECT,
+    /* Drop the link and erase the stored passphrase. ssid may be NULL. */
+    MOTO_CONNECT_WIFI_FORGET,
+    /* Scan for nearby BLE advertisers. */
+    MOTO_CONNECT_SCAN_BLE,
+    /* Drop the current BLE peer; the screen resumes advertising. */
+    MOTO_CONNECT_BLE_DISCONNECT,
+} moto_connect_action_t;
+
+/**
+ * Invoked on the LVGL task, so the implementation must not block: queue the
+ * work and return. ssid/password are only valid for the duration of the call.
+ */
+typedef void (*moto_connect_callback_t)(moto_connect_action_t action,
+                                        const char *ssid,
+                                        const char *password,
+                                        void *context);
+
+void moto_nav_ui_set_connect_callback(moto_connect_callback_t callback,
+                                      void *context);
+/**
+ * The WiFi and BLE halves are reported separately because they are owned by
+ * different tasks; a weather refresh must never clobber the BLE status line.
+ * Strings are copied, so stack buffers are fine.
+ */
+void moto_nav_ui_set_wifi_link(moto_ui_link_state_t state, const char *ssid,
+                               const char *detail);
+void moto_nav_ui_set_ble_link(moto_ui_link_state_t state, const char *name,
+                              const char *detail);
+void moto_nav_ui_set_wifi_list(const moto_ui_wifi_list_t *list);
+void moto_nav_ui_set_ble_list(const moto_ui_ble_list_t *list);
 
 /**
  * Makes the fourth page reachable while it renders the altitude instrument.

@@ -27,6 +27,16 @@ CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 
+# The supplicant's four-way-handshake trace is the only way to tell "the AP
+# never sent EAPOL-Key 1/4" from "our 2/4 did not verify". Those two produce the
+# same reason 15 on the wire log. Raise the compile-time ceiling to DEBUG (the
+# default level stays INFO, so the rest of the firmware is not flooded) and let
+# the supplicant emit its handshake lines; wifi_weather.cpp lifts the "wpa" tag
+# to DEBUG only for the join window.
+CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
+CONFIG_LOG_MAXIMUM_LEVEL=4
+CONFIG_ESP_WIFI_DEBUG_PRINT=y
+
 # Creating the complete four-page LVGL instrument UI calls deeply into LVGL
 # after the vendor BSP has initialized the display. The ESP-IDF default 3584
 # byte app_main stack overflows during that one-time startup on real hardware.

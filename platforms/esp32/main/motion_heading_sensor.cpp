@@ -13,6 +13,7 @@
 // qmi8658.h defines M_PI globally. This adapter does not use that macro and
 // removes it after the official component header to keep C++ <cmath> clean.
 #include "qmi8658.h"
+#include "task_psram.h"
 #ifdef M_PI
 #undef M_PI
 #endif
@@ -78,9 +79,10 @@ esp_err_t MotionHeadingSensor::start(SampleCallback callback, void* context) {
   callback_context_ = context;
   // Sensor callbacks reach the presenter and LVGL adapter. Keep enough margin
   // for those nested frames even though the large map snapshot now remains in
-  // PhoneNavBridge member storage.
-  if (xTaskCreate(task_entry, "moto_qmi_heading", 8'192, this, 3, nullptr) !=
-      pdPASS) {
+  // PhoneNavBridge member storage. The stack sits in PSRAM: internal RAM is
+  // reserved for the radio drivers.
+  if (create_task_in_psram(task_entry, "moto_qmi_heading", 8'192, this, 3) ==
+      nullptr) {
     callback_ = nullptr;
     callback_context_ = nullptr;
     return ESP_ERR_NO_MEM;

@@ -9,9 +9,19 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "moto/ble_protocol/ble_protocol.hpp"
+// ble_npl_event is stored by value below; the event is reused across scan and
+// disconnect requests instead of being allocated per call.
+#include "nimble/nimble_npl.h"
 
 struct ble_gap_event;
 struct ble_gatt_access_ctxt;
+
+/// One advertiser seen during a scan. Only the local name is kept: the screen
+/// has room for a label and a signal figure, nothing more.
+struct BleScanResult {
+  char name[24];
+  std::int8_t rssi;
+};
 
 // ESP32 peripheral/GATT-server transport for the versioned MOTO BLE protocol.
 // NimBLE callbacks only copy characteristic writes into a bounded queue; all
@@ -21,6 +31,8 @@ class BleNavTransport {
   using MessageCallback = moto::ble::AckStatus (*)(
       const moto::ble::ReassembledMessage& message, void* context);
   using LinkCallback = void (*)(bool active, void* context);
+  using ScanDoneCallback = void (*)(const BleScanResult* results,
+                                    std::size_t count, void* context);
 
   BleNavTransport();
   BleNavTransport(const BleNavTransport&) = delete;
@@ -37,6 +49,14 @@ class BleNavTransport {
   static bool send_from_bridge(const moto::ble::Message& message,
                                std::uint8_t frame_flags,
                                void* context);
+
+  // Nearby-device discovery for the connection page. NimBLE's GAP calls must
+  // run on its host task, so both requests are posted there and return at once;
+  // scanning never blocks the render loop.
+  void set_scan_callback(ScanDoneCallback callback, void* context) noexcept;
+  void request_scan(std::uint32_t duration_ms = 4'000);
+  void request_disconnect();
+  bool peer_connected() const noexcept { return connected_.load(); }
 
  private:
   static constexpr std::uint16_t kNoConnection = 0xFFFFU;
@@ -85,6 +105,13 @@ class BleNavTransport {
   void advertise();
   void run_rx_worker();
   void note_link(bool active);
+
+  // Runs on the NimBLE host task: this is where GAP calls are legal.
+  static void host_event_handler(ble_npl_event* event);
+  void handle_host_command();
+  void begin_scan();
+  void finish_scan();
+  void record_scan_report(const struct ble_gap_disc_desc* report);
   void send_connection_status(moto::ble::ConnectionState state);
   void send_ack(std::uint16_t sequence,
                 moto::ble::AckStatus status,
@@ -130,4 +157,19 @@ class BleNavTransport {
   bool has_last_rx_ack_ = false;
   bool notified_link_active_ = false;
   bool started_ = false;
+
+  // ---- nearby-device scan -------------------------------------------------
+  static constexpr std::size_t kScanCapacity = 8;
+  static constexpr std::uint8_t kHostCommandNone = 0;
+  static constexpr std::uint8_t kHostCommandScan = 1;
+  static constexpr std::uint8_t kHostCommandDisconnect = 2;
+
+  ScanDoneCallback scan_callback_ = nullptr;
+  void* scan_callback_context_ = nullptr;
+  ble_npl_event host_event_{};
+  std::atomic<std::uint8_t> host_command_{kHostCommandNone};
+  std::atomic<std::uint32_t> scan_duration_ms_{4'000};
+  BleScanResult scan_results_[kScanCapacity]{};
+  std::size_t scan_count_ = 0;
+  bool scanning_ = false;
 };

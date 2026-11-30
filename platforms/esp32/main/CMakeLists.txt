@@ -1,8 +1,10 @@
 set(MOTO_REPOSITORY_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../..")
 set(MOTO_SHARED_UI_SOURCE
     "${MOTO_REPOSITORY_ROOT}/shared/nav_ui/src/moto_nav_ui.cpp")
-set(MOTO_SHARED_UI_FONT
-    "${MOTO_REPOSITORY_ROOT}/shared/nav_ui/assets/moto_font_nav_16.c")
+set(MOTO_SHARED_UI_FONTS
+    "${MOTO_REPOSITORY_ROOT}/shared/nav_ui/assets/moto_font_cn_16.c"
+    "${MOTO_REPOSITORY_ROOT}/shared/nav_ui/assets/moto_font_cn_20.c"
+    "${MOTO_REPOSITORY_ROOT}/shared/nav_ui/assets/moto_font_cn_28.c")
 set(MOTO_SHARED_UI_INCLUDE
     "${MOTO_REPOSITORY_ROOT}/shared/nav_ui/include")
 set(MOTO_SHARED_NAV_PRESENTER_SOURCE
@@ -19,9 +21,10 @@ idf_component_register(
         "board_port_waveshare_1_75c.cpp"
         "motion_heading_sensor.cpp"
         "phone_nav_bridge.cpp"
+        "wifi_weather.cpp"
         "${MOTO_SHARED_BLE_PROTOCOL_SOURCE}"
         "${MOTO_SHARED_NAV_PRESENTER_SOURCE}"
-        "${MOTO_SHARED_UI_FONT}"
+        "${MOTO_SHARED_UI_FONTS}"
         "${MOTO_SHARED_UI_SOURCE}"
     INCLUDE_DIRS
         "."
@@ -33,10 +36,16 @@ idf_component_register(
         esp_timer
         esp_driver_gpio
         esp_driver_i2c
+        esp_event
         esp_hw_support
+        esp_http_client
+        esp_netif
+        esp_wifi
         freertos
+        json
         log
         lvgl
+        mbedtls
         esp_lcd_co5300
         nvs_flash
         bt

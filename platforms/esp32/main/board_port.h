@@ -56,6 +56,16 @@ void board_port_unlock(void);
 bool board_port_power_button_pressed(void);
 
 /**
+ * True when a panel flush has been in flight for more than three seconds.
+ *
+ * The QSPI driver can wedge itself on a DMA error: esp_lcd then fails every
+ * later transfer and LVGL waits for a flush-ready callback that never comes,
+ * so the screen simply stops updating while the rest of the firmware keeps
+ * running. Safe to call without board_port_lock from any task.
+ */
+bool board_port_display_wedged(void);
+
+/**
  * Request AXP2101 software power-off. Keep a deep-sleep fallback in the caller
  * for the USB-powered case until all three supply combinations are bench-tested.
  */

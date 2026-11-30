@@ -26,14 +26,20 @@
 
 namespace {
 constexpr char kTag[] = "board_waveshare";
-// Keep internal SRAM available for BLE and heading task stacks. Two 320-row
-// PSRAM buffers reduce repeated map traversal and still overlap drawing with
-// QSPI DMA. A 32-row internal-buffer experiment exhausted BLE startup memory.
-// 320-row transfers occasionally starved the QSPI DMA while NimBLE started up
-// ("DMA TX underflow"), which wedged esp_lcd and froze LVGL for good, so the
-// chunk is kept small enough that one stalled burst cannot take the panel down.
-constexpr std::uint16_t kDrawBufferHeight = 80;
-constexpr bool kDrawBuffersUsePsram = true;
+// The draw buffers live in internal SRAM on purpose. Serving the QSPI DMA
+// straight out of PSRAM is what produced "DMA TX underflow" whenever the radio
+// or the flash cache held the external bus, and a stalled transfer wedges
+// esp_lcd for good. Letting spi_master bounce every transaction through
+// internal RAM instead only moved the failure: a 24-row bounce is 22 KiB and
+// the allocation fails once NimBLE is up ("Failed to allocate priv TX buffer").
+// An internal 6-row buffer is 466*6*2 = 5.6 KiB, two of them cost 11.2 KiB once
+// at init time, and no PSRAM is ever in the DMA path. The height was 8 until
+// the WiFi driver needed four static receive buffers instead of two to finish
+// the four-way handshake; giving back those 3.7 KiB is cheaper than starving
+// the radio, and the extra flushes are asynchronous DMA so the frame time is
+// unchanged.
+constexpr std::uint16_t kDrawBufferHeight = 6;
+constexpr bool kDrawBuffersUsePsram = false;
 constexpr std::size_t kLvglExtraPoolBytes = 2U * 1024U * 1024U;
 static_assert(kLvglExtraPoolBytes <= LV_MEM_POOL_EXPAND_SIZE,
               "LVGL TLSF must support the board's extra PSRAM pool");
@@ -113,6 +119,11 @@ struct DisplayTiming {
   std::uint32_t over_budget_frames = 0;
 } display_timing;
 
+// Timestamp of the flush currently in flight, readable without the LVGL lock so
+// a watchdog on another task can tell "slow" from "never coming back". A
+// healthy flush finishes in single-digit milliseconds.
+volatile std::int64_t g_flush_inflight_since_us = 0;
+
 void display_timing_event(lv_event_t* event) {
   const lv_event_code_t code = lv_event_get_code(event);
   const std::int64_t now_us = esp_timer_get_time();
@@ -125,6 +136,7 @@ void display_timing_event(lv_event_t* event) {
     // This observer is registered after the TE gate, so this interval isolates
     // flush_cb itself: byte swapping, cache work and panel/DMA submission.
     timing.flush_callback_start_us = now_us;
+    g_flush_inflight_since_us = now_us;
   } else if (code == LV_EVENT_FLUSH_FINISH && timing.flush_callback_start_us != 0) {
     const auto duration = static_cast<std::uint32_t>(
         now_us - timing.flush_callback_start_us);
@@ -132,6 +144,7 @@ void display_timing_event(lv_event_t* event) {
     if (duration > timing.flush_callback_max_us)
       timing.flush_callback_max_us = duration;
     timing.flush_callback_start_us = 0;
+    g_flush_inflight_since_us = 0;
   } else if (code == LV_EVENT_FLUSH_WAIT_START) {
     timing.flush_wait_start_us = now_us;
   } else if (code == LV_EVENT_FLUSH_WAIT_FINISH && timing.flush_wait_start_us != 0) {
@@ -246,11 +259,17 @@ esp_err_t initialize_hidden_panel(std::size_t maximum_transfer_size,
   io_config.lcd_cmd_bits = 32;
   io_config.lcd_param_bits = 8;
   io_config.flags.quad_mode = true;
-  // ESP32-S3 GPSPI can read an aligned PSRAM color buffer directly through
-  // GDMA. Without this flag esp_lcd allocates and copies into a same-sized
-  // internal bounce buffer for every flush, which caused the old large-buffer
-  // configuration to fail once NimBLE was active.
-  io_config.flags.psram_dma_direct = true;
+  // The QSPI DMA must not read memory that lives behind the flash cache. On
+  // the S3 a cached PSRAM read stalls whenever the radio, the flash cache or
+  // the other core touches the same bus, the GDMA TX FIFO runs dry, and the
+  // driver reports "DMA TX underflow". From there esp_lcd cannot recycle the
+  // transaction, every later flush fails with ESP_ERR_INVALID_STATE, LVGL
+  // never gets its flush-ready callback and the panel stays on its last frame
+  // while the rest of the firmware keeps running. The draw buffers are
+  // internal (see kDrawBuffersUsePsram), so the normal path needs no copy at
+  // all; keeping this false only guards a stray PSRAM-sourced transfer, which
+  // now gets a 7.5 KiB bounce that always fits.
+  io_config.flags.psram_dma_direct = false;
   esp_lcd_panel_io_handle_t new_panel_io = nullptr;
   ESP_RETURN_ON_ERROR(
       esp_lcd_new_panel_io_spi(
@@ -815,6 +834,12 @@ esp_err_t initialize_power_control() {
   return ESP_OK;
 }
 }  // namespace
+
+extern "C" bool board_port_display_wedged(void) {
+  const std::int64_t since = g_flush_inflight_since_us;
+  if (since == 0) return false;
+  return esp_timer_get_time() - since > 3'000'000;
+}
 
 extern "C" esp_err_t board_port_init(void) {
   if (display != nullptr) {

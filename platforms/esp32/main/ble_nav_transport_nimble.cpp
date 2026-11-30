@@ -7,8 +7,10 @@
 #include "connection_epoch_gate.hpp"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "host/ble_gap.h"
 #include "host/ble_gatt.h"
 #include "host/ble_hs.h"
+#include "host/ble_hs_adv.h"
 #include "host/ble_uuid.h"
 #include "host/util/util.h"
 #include "nimble/nimble_port.h"
@@ -17,6 +19,7 @@
 #include "os/os_mbuf.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
+#include "task_psram.h"
 
 extern "C" void ble_store_config_init(void);
 
@@ -121,14 +124,18 @@ esp_err_t BleNavTransport::start() {
   }
   ble_store_config_init();
 
-  if (xTaskCreate(rx_task, "moto_ble_rx", 8192, this, 5,
-                  &rx_task_handle_) != pdPASS) {
+  if (create_task_in_psram(rx_task, "moto_ble_rx", 8192, this, 5,
+                           &rx_task_handle_) == nullptr) {
     ESP_LOGE(kTag, "could not start BLE protocol worker");
     return ESP_ERR_NO_MEM;
   }
 
   active_instance_ = this;
   started_ = true;
+  // The connection page asks for scans and disconnects from the LVGL task, but
+  // NimBLE only accepts GAP calls on its own host task. One reusable event is
+  // enough because a second request simply overwrites the pending command.
+  ble_npl_event_init(&host_event_, host_event_handler, this);
   nimble_port_freertos_init(host_task);
   ESP_LOGI(kTag, "BLE peripheral started; service=%s", moto::ble::kServiceUuid);
   return ESP_OK;
@@ -246,6 +253,15 @@ int BleNavTransport::gap_event(ble_gap_event* event, void* argument) {
       self->advertise();
       return 0;
 
+    case BLE_GAP_EVENT_DISC:
+      self->record_scan_report(&event->disc);
+      return 0;
+
+    case BLE_GAP_EVENT_DISC_COMPLETE:
+      self->scanning_ = false;
+      self->finish_scan();
+      return 0;
+
     case BLE_GAP_EVENT_SUBSCRIBE: {
       if (!moto::esp32::is_tx_subscription_event(
               event->subscribe.attr_handle, self->tx_value_handle_)) {
@@ -345,9 +361,124 @@ void BleNavTransport::advertise() {
   }
 }
 
+// ---- nearby-device discovery ----------------------------------------------
+
+void BleNavTransport::set_scan_callback(ScanDoneCallback callback,
+                                        void* context) noexcept {
+  scan_callback_ = callback;
+  scan_callback_context_ = context;
+}
+
+void BleNavTransport::request_scan(std::uint32_t duration_ms) {
+  if (!started_) return;
+  scan_duration_ms_.store(duration_ms);
+  host_command_.store(kHostCommandScan);
+  ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &host_event_);
+}
+
+void BleNavTransport::request_disconnect() {
+  if (!started_) return;
+  host_command_.store(kHostCommandDisconnect);
+  ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &host_event_);
+}
+
+void BleNavTransport::host_event_handler(ble_npl_event* event) {
+  auto* self = static_cast<BleNavTransport*>(ble_npl_event_get_arg(event));
+  if (self != nullptr) {
+    self->handle_host_command();
+  }
+}
+
+void BleNavTransport::handle_host_command() {
+  // A scan and a disconnect cannot be queued together: the newest request wins
+  // and the older one is dropped, which is what a rider tapping twice expects.
+  const std::uint8_t command = host_command_.exchange(kHostCommandNone);
+  switch (command) {
+    case kHostCommandScan:
+      begin_scan();
+      break;
+    case kHostCommandDisconnect: {
+      const std::uint16_t handle = connection_handle_.load();
+      if (connected_.load() && handle != kNoConnection) {
+        const int rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+        if (rc != 0) {
+          ESP_LOGW(kTag, "disconnect rejected: rc=%d", rc);
+        }
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void BleNavTransport::begin_scan() {
+  if (scanning_) return;
+  scan_count_ = 0;
+  scanning_ = true;
+
+  ble_gap_disc_params parameters{};
+  // Interval and window of zero leave the controller defaults in place; the
+  // radio is shared with the advertising link, so tuning them here would only
+  // trade scan latency against navigation traffic.
+  parameters.itvl = 0;
+  parameters.window = 0;
+  parameters.filter_policy = 0;
+  parameters.limited = 0;
+  parameters.passive = 0;
+  parameters.filter_duplicates = 1;
+
+  const auto duration = static_cast<std::int32_t>(scan_duration_ms_.load());
+  const int rc =
+      ble_gap_disc(own_address_type_, duration, &parameters, gap_event, this);
+  if (rc != 0) {
+    ESP_LOGW(kTag, "scan could not start: rc=%d", rc);
+    scanning_ = false;
+    finish_scan();
+    return;
+  }
+  ESP_LOGI(kTag, "scanning for %ld ms", static_cast<long>(duration));
+}
+
+void BleNavTransport::record_scan_report(
+    const struct ble_gap_disc_desc* report) {
+  if (report == nullptr || report->data == nullptr) return;
+
+  ble_hs_adv_fields fields{};
+  if (ble_hs_adv_parse_fields(&fields, report->data, report->length_data) != 0) {
+    return;
+  }
+  if (fields.name == nullptr || fields.name_len == 0) return;
+
+  char name[sizeof(scan_results_[0].name)] = {};
+  std::size_t length = fields.name_len;
+  if (length >= sizeof(name)) length = sizeof(name) - 1;
+  std::memcpy(name, fields.name, length);
+  name[length] = '\0';
+  if (name[0] == '\0') return;
+  // The screen hears its own advertisement in every scan; listing "MOTO GPS"
+  // as a nearby device would only confuse the rider.
+  if (std::strcmp(name, kDeviceName) == 0) return;
+  for (std::size_t index = 0; index < scan_count_; ++index) {
+    if (std::strcmp(scan_results_[index].name, name) == 0) return;
+  }
+  if (scan_count_ >= kScanCapacity) return;
+
+  std::memcpy(scan_results_[scan_count_].name, name, length + 1);
+  scan_results_[scan_count_].rssi = static_cast<std::int8_t>(report->rssi);
+  ++scan_count_;
+}
+
+void BleNavTransport::finish_scan() {
+  ESP_LOGI(kTag, "scan complete: %u advertisers",
+           static_cast<unsigned>(scan_count_));
+  if (scan_callback_ != nullptr) {
+    scan_callback_(scan_results_, scan_count_, scan_callback_context_);
+  }
+}
+
 void BleNavTransport::host_task(void*) {
-  nimble_port_run();
-  nimble_port_freertos_deinit();
+  nimble_port_run();  nimble_port_freertos_deinit();
 }
 
 void BleNavTransport::rx_task(void* argument) {

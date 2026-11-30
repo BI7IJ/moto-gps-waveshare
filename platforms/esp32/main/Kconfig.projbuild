@@ -1,0 +1,36 @@
+menu "MOTO GPS weather link"
+
+    config MOTO_WIFI_SSID
+        string "Factory-provided hotspot SSID (leave empty)"
+        default ""
+        help
+            Optional factory default. Leave empty: the round screen scans every
+            network in range and the rider picks one on the connection page.
+            A non-empty value only pre-fills the first boot; after that the
+            network chosen on the screen wins and is stored in NVS.
+            The ESP32-S3 radio is 2.4 GHz only, so an iPhone hotspot needs
+            "Maximize Compatibility" enabled.
+
+    config MOTO_WIFI_PASSWORD
+        string "Phone hotspot password"
+        default ""
+        help
+            WPA2 passphrase of the phone hotspot.
+
+    config MOTO_AMAP_KEY
+        string "AMap web service key"
+        default ""
+        help
+            Web service key from console.amap.com. Used for /v3/ip (adcode
+            lookup) and /v3/weather/weatherInfo (live conditions). Leave empty
+            to keep the weather page idle.
+
+    config MOTO_WEATHER_REFRESH_MINUTES
+        int "Weather refresh interval (minutes)"
+        default 15
+        range 5 120
+        help
+            How often a good reading is refreshed. Failed fetches retry after
+            one minute so a dropped hotspot recovers quickly.
+
+endmenu
