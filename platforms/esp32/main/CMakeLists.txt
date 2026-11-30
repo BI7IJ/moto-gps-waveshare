@@ -3,7 +3,6 @@ set(MOTO_SHARED_UI_SOURCE
     "${MOTO_REPOSITORY_ROOT}/shared/nav_ui/src/moto_nav_ui.cpp")
 set(MOTO_SHARED_UI_FONTS
     "${MOTO_REPOSITORY_ROOT}/shared/nav_ui/assets/moto_font_cn_16.c"
-    "${MOTO_REPOSITORY_ROOT}/shared/nav_ui/assets/moto_font_cn_20.c"
     "${MOTO_REPOSITORY_ROOT}/shared/nav_ui/assets/moto_font_cn_28.c")
 set(MOTO_SHARED_UI_INCLUDE
     "${MOTO_REPOSITORY_ROOT}/shared/nav_ui/include")

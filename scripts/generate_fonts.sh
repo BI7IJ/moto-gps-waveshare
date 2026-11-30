@@ -3,7 +3,6 @@
 #
 #   moto_font_cn_16 - every GB2312 hanzi and symbol plus printable ASCII.
 #                     Small labels: humidity, status, navigation state.
-#   moto_font_cn_20 - weather condition vocabulary for the 20 px line.
 #   moto_font_cn_28 - weather vocabulary, the words the weather page prints
 #                     around its readings, the connection lifecycle titles and
 #                     the hanzi that appear in Chinese place names. The city is
@@ -62,10 +61,6 @@ sys.stdout.write(''.join(seen))
 npx --yes lv_font_conv --font "$font" --size 16 --bpp 4 --format lvgl \
   --no-compress --symbols "$cjk" -r 0x20-0x7E \
   -o "${assets}/moto_font_cn_16.c"
-
-npx --yes lv_font_conv --font "$font" --size 20 --bpp 4 --format lvgl \
-  --no-compress --symbols "$weather" -r 0x20-0x7E \
-  -o "${assets}/moto_font_cn_20.c"
 
 npx --yes lv_font_conv --font "$font" --size 28 --bpp 4 --format lvgl \
   --no-compress --symbols "${place_chars}${weather}${weather_labels}${lifecycle}" \

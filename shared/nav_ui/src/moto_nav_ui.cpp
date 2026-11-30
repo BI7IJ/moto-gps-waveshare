@@ -20,7 +20,6 @@
 // 28 px faces only need the small controlled vocabularies listed in
 // scripts/generate_fonts.sh.
 LV_FONT_DECLARE(moto_font_cn_16);
-LV_FONT_DECLARE(moto_font_cn_20);
 LV_FONT_DECLARE(moto_font_cn_28);
 
 namespace {
@@ -304,15 +303,16 @@ struct Ui {
     lv_obj_t *weather_humidity_marker = nullptr;
     lv_obj_t *weather_status = nullptr;
 
+    // The compass dial is one bitmap refreshed on a 50 ms timer. Seventy-two
+    // tick lines as separate objects meant seventy-two dirty regions per frame
+    // and the page felt sticky while panning; a single canvas is one region.
+    lv_obj_t *compass_canvas = nullptr;
+    lv_timer_t *compass_timer = nullptr;
     lv_obj_t *compass_heading = nullptr;
-    lv_obj_t *compass_cardinal = nullptr;
     lv_obj_t *compass_speed = nullptr;
     // The speed keeps the heading's 48 px digits; only the unit is set at half
     // that size, so the two are separate labels pinned either side of centre.
     lv_obj_t *compass_speed_unit = nullptr;
-    lv_obj_t *compass_ticks[kCompassTickCount]{};
-    lv_point_precise_t compass_tick_points[kCompassTickCount][2]{};
-    lv_obj_t *compass_letters[4]{};
 
     lv_obj_t *music_source = nullptr;
     lv_obj_t *music_title = nullptr;
@@ -1777,46 +1777,174 @@ void update_weather(const moto_weather_state_t *state) {
                       has_text(state->status) ? state->status : "");
 }
 
+// ---------------------------------------------------------------------------
+// Compass dial
+//
+// Modelled on an aircraft heading indicator: the card (ticks, 30-degree
+// numbers, N/E/S/W) rotates under a fixed index, while the aircraft symbol and
+// the two readouts stay put. Easing is two-stage on purpose - a slow low-pass
+// on the sensor value and a chase on the drawn angle - so hand tremor never
+// reaches the dial and a real turn still settles quickly, without snapping.
+double wrap_deg(double degrees) {
+    while(degrees > 180.0) degrees -= 360.0;
+    while(degrees <= -180.0) degrees += 360.0;
+    return degrees;
+}
+
+double g_compass_target = 0.0;
+double g_compass_display = 0.0;
+bool g_compass_have_target = false;
+
+void draw_compass_dial(double heading) {
+    if(ui.compass_canvas == nullptr) return;
+
+    lv_layer_t layer;
+    lv_canvas_init_layer(ui.compass_canvas, &layer);
+    lv_canvas_fill_bg(ui.compass_canvas, kBlack, LV_OPA_COVER);
+
+    const int cx = px(180);
+    const int cy = px(180);
+
+    lv_draw_arc_dsc_t rim;
+    lv_draw_arc_dsc_init(&rim);
+    rim.color = kGraphite;
+    rim.width = px(2);
+    rim.rounded = 0;
+    rim.opa = LV_OPA_COVER;
+    rim.center.x = static_cast<lv_coord_t>(cx);
+    rim.center.y = static_cast<lv_coord_t>(cy);
+    rim.radius = static_cast<std::uint16_t>(px(179));
+    rim.start_angle = 0;
+    rim.end_angle = 359.9;
+    lv_draw_arc(&layer, &rim);
+
+    // 72 ticks, every 5 degrees: long at 30, medium at 10, short otherwise.
+    // The four 45-degree diagonals are picked out in the accent colour.
+    for(int i = 0; i < 72; ++i) {
+        const double screen = (i * 5.0 - heading) * kPi / 180.0;
+        const double sin_a = std::sin(screen);
+        const double cos_a = std::cos(screen);
+        const bool major = (i % 6) == 0;
+        const bool half = (i % 3) == 0;
+        const double outer = px(163.0);
+        const double inner = px(major ? 144.0 : (half ? 151.0 : 156.0));
+
+        lv_draw_line_dsc_t tick;
+        lv_draw_line_dsc_init(&tick);
+        tick.color = ((i % 18) == 9) ? kHotRead : kSoft;
+        tick.width = px(major ? 3 : 2);
+        tick.opa = LV_OPA_COVER;
+        tick.round_start = 0;
+        tick.round_end = 0;
+        tick.p1.x = static_cast<lv_value_precise_t>(cx + sin_a * outer);
+        tick.p1.y = static_cast<lv_value_precise_t>(cy - cos_a * outer);
+        tick.p2.x = static_cast<lv_value_precise_t>(cx + sin_a * inner);
+        tick.p2.y = static_cast<lv_value_precise_t>(cy - cos_a * inner);
+        lv_draw_line(&layer, &tick);
+    }
+
+    // Every 30 degrees carries either a cardinal or a two-digit number, and all
+    // twelve sit on the same ring, exactly as on the reference instrument: the
+    // cardinals are not an inner circle, they simply replace 0/9/18/27. The
+    // letters are a step larger than the digits, no more.
+    static const char *const kCardinals[4] = {"N", "E", "S", "W"};
+    // The strings must outlive the draw task: lv_draw_label only queues the
+    // pointer and paints when the layer is finished, so a stack buffer here
+    // means every position renders whatever the last loop iteration left -
+    // which is exactly how all twelve marks once came out as "33".
+    static char tick_text[12][4];
+    for(int i = 0; i < 72; i += 6) {
+        const double screen = (i * 5.0 - heading) * kPi / 180.0;
+        const double sin_a = std::sin(screen);
+        const double cos_a = std::cos(screen);
+        char *text = tick_text[i / 6];
+        const lv_font_t *font = &lv_font_montserrat_14;
+        if((i % 18) == 0) {
+            std::snprintf(text, sizeof(tick_text[0]), "%s", kCardinals[i / 18]);
+            font = &lv_font_montserrat_24;
+        } else {
+            std::snprintf(text, sizeof(tick_text[0]), "%d", i / 2);
+        }
+        const double radius = 128.0;
+        lv_draw_label_dsc_t label;
+        lv_draw_label_dsc_init(&label);
+        label.text = text;
+        // The four cardinals carry the accent colour so the cardinal points
+        // stand out from the plain numbers at a glance.
+        label.color = ((i % 18) == 0) ? kHotRead : kSoft;
+        label.font = font;
+        label.align = LV_TEXT_ALIGN_CENTER;
+        const double tx = static_cast<double>(cx) + sin_a * px(radius);
+        const double ty = static_cast<double>(cy) - cos_a * px(radius);
+        lv_area_t area;
+        area.x1 = static_cast<lv_coord_t>(tx - px(18));
+        area.y1 = static_cast<lv_coord_t>(ty - px(11));
+        area.x2 = static_cast<lv_coord_t>(tx + px(18));
+        area.y2 = static_cast<lv_coord_t>(ty + px(11));
+        lv_draw_label(&layer, &label, &area);
+    }
+
+    const auto fill = [&](double x1, double y1, double x2, double y2,
+                          lv_color_t color) {
+        lv_draw_rect_dsc_t rect;
+        lv_draw_rect_dsc_init(&rect);
+        rect.bg_color = color;
+        rect.bg_opa = LV_OPA_COVER;
+        rect.radius = 1;
+        lv_area_t area;
+        area.x1 = static_cast<lv_coord_t>(px(x1));
+        area.y1 = static_cast<lv_coord_t>(px(y1));
+        area.x2 = static_cast<lv_coord_t>(px(x2));
+        area.y2 = static_cast<lv_coord_t>(px(y2));
+        lv_draw_rect(&layer, &rect, &area);
+    };
+
+    // Fixed airframe, drawn last so it always sits over the card.
+    fill(176, 122, 184, 221, kSoft);
+    fill(128, 146, 232, 156, kSoft);
+    fill(156, 208, 204, 216, kSoft);
+    fill(176, 8, 184, 24, kHotRead);
+
+    lv_canvas_finish_layer(ui.compass_canvas, &layer);
+}
+
+void compass_tick(lv_timer_t *timer) {
+    LV_UNUSED(timer);
+    // Hidden pages cost nothing: the dial is only repainted while it is the one
+    // on screen, so panning between pages never fights with this timer.
+    if(ui.page != MOTO_UI_PAGE_COMPASS) return;
+    if(ui.compass_canvas == nullptr || !g_compass_have_target) return;
+    const double diff = wrap_deg(g_compass_target - g_compass_display);
+    if(std::fabs(diff) < 0.05) return;
+    g_compass_display = wrap_deg(g_compass_display + diff * 0.22);
+    draw_compass_dial(g_compass_display);
+}
+
 void update_compass(const moto_ui_state_t *state) {
     char heading[12];
     std::snprintf(heading, sizeof(heading), "%03u°",
-                  static_cast<unsigned>(state->heading_deg));
+                  static_cast<unsigned>(state->heading_deg % 360));
     lv_label_set_text(ui.compass_heading, heading);
-    lv_label_set_text(ui.compass_cardinal, cardinal_name(state->heading_deg));
-    char speed[20];
-    // The "km/h" unit is a separate, half-size label pinned beside these digits.
+
+    char speed[8];
     std::snprintf(speed, sizeof(speed), "%u",
                   static_cast<unsigned>(state->speed_kph));
     lv_label_set_text(ui.compass_speed, speed);
 
-    const double heading_rad = state->heading_deg * kPi / 180.0;
-    for(int i = 0; i < kCompassTickCount; ++i) {
-        const double angle = i * 15.0 * kPi / 180.0 - heading_rad;
-        const double inner = px(i % 3 == 0 ? 138.0 : 145.0);
-        ui.compass_tick_points[i][0] = {
-            static_cast<lv_value_precise_t>(px(180.0) + std::sin(angle) * px(154.0)),
-            static_cast<lv_value_precise_t>(px(180.0) - std::cos(angle) * px(154.0)),
-        };
-        ui.compass_tick_points[i][1] = {
-            static_cast<lv_value_precise_t>(px(180.0) + std::sin(angle) * inner),
-            static_cast<lv_value_precise_t>(px(180.0) - std::cos(angle) * inner),
-        };
-        lv_line_set_points_mutable(ui.compass_ticks[i],
-                                   ui.compass_tick_points[i], 2);
-        lv_obj_set_style_line_color(ui.compass_ticks[i], i == 0 ? kAmber : kQuiet, 0);
+    // Stage one of the easing: the target itself follows the sensor slowly, so
+    // a few degrees of shake never become a visible wobble.
+    const double sensor = static_cast<double>(state->heading_deg % 360);
+    if(!g_compass_have_target) {
+        g_compass_target = wrap_deg(sensor);
+        g_compass_display = g_compass_target;
+        g_compass_have_target = true;
+        draw_compass_dial(g_compass_display);
+        return;
     }
-
-    static const double bearings[4] = {0.0, 90.0, 180.0, 270.0};
-    static const char *letters[4] = {"N", "E", "S", "W"};
-    for(int i = 0; i < 4; ++i) {
-        const double angle = bearings[i] * kPi / 180.0 - heading_rad;
-        const int x = static_cast<int>(px(180.0) + std::sin(angle) * px(112.0));
-        const int y = static_cast<int>(px(180.0) - std::cos(angle) * px(112.0));
-        lv_label_set_text(ui.compass_letters[i], letters[i]);
-        lv_obj_set_pos(ui.compass_letters[i], x - px(14), y - px(10));
-        lv_obj_set_style_text_color(ui.compass_letters[i], i == 0 ? kAmber : kQuiet, 0);
-    }
+    g_compass_target =
+        wrap_deg(g_compass_target + wrap_deg(sensor - g_compass_target) * 0.18);
 }
+
 
 void update_music_view() {
     lv_label_set_text(ui.music_source, ui.music.connected ? ui.music_source_text : "手机未连接");
@@ -2266,55 +2394,65 @@ void create_weather_page() {
                          kWeatherTempRadius, weather_temp_angle(20));
     place_weather_marker(ui.weather_humidity_marker, kWeatherHumCenterY,
                          kWeatherHumRadius, weather_humidity_angle(45));
+
+    // Same reason as the compass page: the canvas and the markers are
+    // decoration and would otherwise swallow the swipe before ui.screen's
+    // gesture handler ever sees it.
+    const std::uint32_t child_count = lv_obj_get_child_count(page);
+    for(std::uint32_t i = 0; i < child_count; ++i) {
+        lv_obj_t *child = lv_obj_get_child(page, i);
+        if(child == nullptr) continue;
+        lv_obj_add_flag(child, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_remove_flag(child, LV_OBJ_FLAG_CLICKABLE);
+    }
 }
 
 void create_compass_page() {
     lv_obj_t *page = ui.pages[MOTO_UI_PAGE_COMPASS];
-    for(int i = 0; i < kCompassTickCount; ++i) {
-        ui.compass_ticks[i] = lv_line_create(page);
-        lv_obj_set_size(ui.compass_ticks[i], MOTO_UI_CANVAS_WIDTH,
-                        MOTO_UI_CANVAS_HEIGHT);
-        lv_obj_set_style_line_width(ui.compass_ticks[i], px(i % 3 == 0 ? 3 : 2), 0);
-        lv_obj_set_style_line_color(ui.compass_ticks[i], kQuiet, 0);
-    }
-    for(int i = 0; i < 4; ++i) {
-        ui.compass_letters[i] = make_label(page, &lv_font_montserrat_16, kQuiet, "N");
-        lv_obj_set_size(ui.compass_letters[i], px(28), px(22));
-        lv_obj_set_style_text_align(ui.compass_letters[i], LV_TEXT_ALIGN_CENTER, 0);
-    }
-    lv_obj_t *index = lv_obj_create(page);
-    lv_obj_remove_style_all(index);
-    lv_obj_set_size(index, px(9), px(9));
-    lv_obj_set_pos(index, px(176), px(18));
-    lv_obj_set_style_bg_color(index, kRed, 0);
-    lv_obj_set_style_bg_opa(index, LV_OPA_COVER, 0);
-    lv_obj_set_style_transform_rotation(index, 450, 0);
 
-    // Heading and speed share the same type size so the two numbers read as one
-    // instrument; the three stacked blocks are re-centred around the rose to
-    // keep equal breathing room once the speed line grows.
-    ui.compass_heading = make_label(page, &lv_font_montserrat_48, kAmber, "359°");
-    lv_obj_align(ui.compass_heading, LV_ALIGN_CENTER, 0, px(-52));
-    ui.compass_cardinal = make_label(page, &lv_font_montserrat_20, kAmber, "N");
-    lv_obj_align(ui.compass_cardinal, LV_ALIGN_CENTER, 0, 0);
+    static void *dial_buffer = nullptr;
+    if(dial_buffer == nullptr) {
+        dial_buffer = lv_malloc(static_cast<std::size_t>(MOTO_UI_CANVAS_WIDTH) *
+                                MOTO_UI_CANVAS_WIDTH * 2);
+        if(dial_buffer == nullptr) return;
+    }
+    ui.compass_canvas = lv_canvas_create(page);
+    lv_obj_set_pos(ui.compass_canvas, 0, 0);
+    lv_canvas_set_buffer(ui.compass_canvas, dial_buffer, MOTO_UI_CANVAS_WIDTH,
+                         MOTO_UI_CANVAS_WIDTH, LV_COLOR_FORMAT_RGB565);
+    lv_obj_clear_flag(ui.compass_canvas, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(ui.compass_canvas, LV_OBJ_FLAG_GESTURE_BUBBLE);
 
-    // The unit is half the type size of the digits. Both labels get a fixed
-    // width with the text hugging the inner edge, so the digits grow leftwards
-    // from the centre and the unit never drifts as 9 becomes 180.
-    ui.compass_speed = make_label(page, &lv_font_montserrat_48, kWhite, "72");
-    lv_obj_set_width(ui.compass_speed, px(150));
+    // Heading above the nose, speed below the tail. Both are painted onto the
+    // airframe rather than onto the rotating card, which is what makes the
+    // dial read as an instrument instead of a spinning chart.
+    ui.compass_heading =
+        make_label(page, &lv_font_montserrat_28, kWhite, "000°");
+    lv_obj_align(ui.compass_heading, LV_ALIGN_CENTER, 0, px(-77));
+
+    ui.compass_speed = make_label(page, &lv_font_montserrat_48, kWhite, "0");
+    lv_obj_set_width(ui.compass_speed, px(80));
     lv_obj_set_style_text_align(ui.compass_speed, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_style_text_letter_space(ui.compass_speed, px(1), 0);
-    lv_obj_align(ui.compass_speed, LV_ALIGN_CENTER, px(-78), px(52));
+    lv_obj_align(ui.compass_speed, LV_ALIGN_CENTER, px(-28), px(71));
 
-    ui.compass_speed_unit = make_label(page, &lv_font_montserrat_24, kWhite,
-                                       "km/h");
-    lv_obj_set_width(ui.compass_speed_unit, px(110));
+    ui.compass_speed_unit =
+        make_label(page, &lv_font_montserrat_20, kQuiet, "km/h");
+    lv_obj_set_width(ui.compass_speed_unit, px(64));
     lv_obj_set_style_text_align(ui.compass_speed_unit, LV_TEXT_ALIGN_LEFT, 0);
-    lv_obj_align(ui.compass_speed_unit, LV_ALIGN_CENTER, px(58), px(52));
-    // The two baselines sit 4 px apart; lift the unit onto the digit line.
-    lv_obj_set_style_translate_y(ui.compass_speed_unit, px(-4), 0);
+    lv_obj_align(ui.compass_speed_unit, LV_ALIGN_CENTER, px(46), px(75));
+
+    // Decoration must not swallow the pager's swipe.
+    lv_obj_add_flag(ui.compass_heading, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_flag(ui.compass_speed, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_flag(ui.compass_speed_unit, LV_OBJ_FLAG_GESTURE_BUBBLE);
+
+    draw_compass_dial(0.0);
+
+    if(ui.compass_timer == nullptr) {
+        ui.compass_timer = lv_timer_create(compass_tick, 50, nullptr);
+    }
 }
+
 
 void create_music_page() {
     lv_obj_t *page = ui.pages[MOTO_UI_PAGE_MUSIC];

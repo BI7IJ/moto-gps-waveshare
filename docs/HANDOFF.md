@@ -1,0 +1,82 @@
+# 交接说明（2026-12-01 定稿）
+
+这一版是 Moto GPS 表盘的定稿：WiFi 四次握手修复、天气页双环仪表、罗盘页航空仪表改版。本文把“东西在哪、怎么编译、怎么刷机”固定下来，避免下次重新摸索。
+
+## 1. 文件位置
+
+| 内容 | 路径 |
+|---|---|
+| 工程根目录 | `D:\esp\projects\moto-gps` |
+| 定稿固件 | `platforms\esp32\build\moto_gps_esp32.bin`（3,209,120 B） |
+| 启动器 | `platforms\esp32\build\bootloader\bootloader.bin` |
+| 分区表 | `platforms\esp32\build\partition_table\partition-table.bin` |
+| 天气页说明 | `docs\weather-page.md` |
+| WiFi 说明 | `docs\wifi-join-redesign.md` |
+| 诊断固件（源码） | `D:\esp\projects\wifi_probe`（构建产物已清，需要时重编） |
+| ESP-IDF | `D:\esp\esp-idf`，工具链 `D:\esp\.espressif` |
+
+## 2. 编译
+
+在 **PowerShell** 里执行（不要用 bash，bash 会因为 MSYSTEM 被 idf_tools 拒绝）：
+
+```powershell
+$env:IDF_PATH='D:\esp\esp-idf'
+$env:IDF_TOOLS_PATH='D:\esp\.espressif'
+$env:PATH='D:\esp\.espressif\tools\ninja\1.12.1;D:\esp\.espressif\tools\xtensa-esp-elf\esp-14.2.0_20260121\xtensa-esp-elf\bin;' + $env:PATH
+& 'D:\esp\.espressif\tools\ninja\1.12.1\ninja.exe' -C 'D:\esp\projects\moto-gps\platforms\esp32\build'
+```
+
+- 正常增量：**1 分 40 秒**左右
+- 改了 `CMakeLists.txt` 或 `sdkconfig`：会触发 CMake 重配置，**6 分钟**
+- 改了 `config/lv_conf.h`：会重编整个 LVGL（813 个目标，**约 70 分钟**），尽量别动
+
+如果 ninja 卡在等管道、不再推进：删掉 `build\build.ninja.tmp*`、`touch build\build.ninja`，再跑一次即可跳过重配置。
+
+## 3. 刷机
+
+```bash
+cd /d/esp/projects/moto-gps/platforms/esp32/build
+/d/esp/.espressif/python_env/idf5.5_py3.12_env/Scripts/python.exe \
+  /d/esp/esp-idf/components/esptool_py/esptool/esptool.py \
+  --chip esp32s3 -p COM3 -b 460800 \
+  --before default_reset --after hard_reset \
+  write_flash 0x10000 moto_gps_esp32.bin
+```
+
+**只刷 app**（日常改界面用这个）。如果刷过别的工程（例如 `wifi_probe`），分区表会被覆盖成 1 MB，必须三件一起刷：
+
+```
+0x0     bootloader/bootloader.bin
+0x8000  partition_table/partition-table.bin
+0x10000 moto_gps_esp32.bin
+```
+
+## 4. 串口日志
+
+```bash
+cd /d/esp/projects/moto-gps/tools
+/d/esp/.espressif/python_env/idf5.5_py3.12_env/Scripts/python.exe -u wifi_capture.py 600 COM3
+```
+
+日志写到 `wifi_capture.log`。**注意这个文件会包含明文 WiFi 密码，不要提交、不要外传。**
+
+## 5. 定稿状态
+
+| 项目 | 实测值 |
+|---|---|
+| 导航页 | 25.0 fps，render 约 24 ms |
+| 天气页 | 静止不重绘；数据每 15 分钟刷新，`岳阳 晴 16 C, 湿度 66%, 风 6 m/s` |
+| 罗盘页 | 转动约 8.5 fps（全屏 canvas 重绘的固有成本，手感已确认可接受） |
+| 内部堆 | 16~26 KiB，最低 7 KiB |
+| 自动连接 | NVS 已保存 `BI7IJ-2.4`，开机自动联网 |
+
+## 6. 已知限制
+
+1. **城市名**：28 px 字库只含 322 个地名常用字（全国地级市名去重）。极端地名字会显示空框，补 `scripts/generate_fonts.sh` 的 `cities` 变量即可。
+2. **罗盘页帧率**：8.5 fps 是 466×466 全屏重绘的上限。要更高只能改成分块对象方案（刻度从每 5° 降到每 10°），当前未做。
+3. **文字不旋转**：罗盘的数字/字母随位置旋转但文字保持正立（LVGL 不支持文字旋转），与参考照片的“印在盘上”略有差异。
+4. **天气接口**：定位用高德 IP 接口，天气用 open-meteo。前者需要 `CONFIG_MOTO_AMAP_KEY`；后者免费无需 key。
+
+## 7. 备份
+
+打包件上传至华为家庭存储：`\\192.168.1.32\家庭共享\_workbuddy\2026-12-01\`
