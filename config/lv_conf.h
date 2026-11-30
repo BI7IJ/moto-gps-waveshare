@@ -33,7 +33,7 @@
 #define LV_USE_LINE 1
 #define LV_USE_BUTTON 1
 #define LV_USE_ANIMIMG 0
-#define LV_USE_CANVAS 0
+#define LV_USE_CANVAS 1
 #define LV_USE_LOTTIE 0
 #define LV_USE_GIF 0
 

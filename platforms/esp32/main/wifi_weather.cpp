@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -131,12 +132,20 @@ bool body_reserve() {
 // page; only the staleness line changes.
 bool g_have_reading = false;
 int16_t g_temperature = 0;
+int16_t g_temperature_max = 0;
+int16_t g_temperature_min = 0;
 uint16_t g_humidity = 0;
 uint8_t g_wind_power = 0;
+uint8_t g_wind_speed = 0;
 char g_city[kCityCapacity] = "--";
 char g_condition[kConditionCapacity] = "--";
 char g_wind_direction[kWindCapacity] = "";
 char g_adcode[16] = "";
+// Centre of the rectangle the IP lookup reports. open-meteo takes a coordinate
+// rather than an adcode, so this is what the weather request is built from.
+double g_latitude = 0.0;
+double g_longitude = 0.0;
+bool g_have_coordinates = false;
 int64_t g_last_success_us = 0;
 int64_t g_next_refresh_us = 0;
 char g_status[kStatusCapacity] = "等待网络";
@@ -301,8 +310,14 @@ bool http_get(const char *url) {
   config.timeout_ms = kHttpTimeoutMs;
   config.crt_bundle_attach = esp_crt_bundle_attach;
   config.event_handler = on_http_data;
-  config.buffer_size = 1024;
-  config.buffer_size_tx = 256;
+  // Two different buffers, and only one of them was ever large enough. The TX
+  // side builds the request line plus Host/User-Agent/Accept in this buffer; at
+  // 256 bytes it overflows, the header never completes, and the server simply
+  // never answers, which surfaces as a connect timeout rather than a buffer
+  // error. The RX side holds the response headers, which behind Cloudflare are
+  // longer than the AMap endpoints'.
+  config.buffer_size = 2048;
+  config.buffer_size_tx = 1024;
 
   esp_http_client_handle_t client = esp_http_client_init(&config);
   if (client == nullptr) {
@@ -349,6 +364,27 @@ bool resolve_location() {
     const char *name = city != nullptr && city[0] != '\0' ? city : province;
     text_store_city(g_city, sizeof(g_city), name);
     std::snprintf(g_adcode, sizeof(g_adcode), "%s", adcode);
+
+    // "rectangle" is "minLon,minLat;maxLon,maxLat". Its centre is close enough
+    // to the device's position for a city-level forecast, and it saves a second
+    // geocoding request.
+    const char *rectangle = json_text(root, "rectangle");
+    if (rectangle != nullptr) {
+      double min_lon = 0.0;
+      double min_lat = 0.0;
+      double max_lon = 0.0;
+      double max_lat = 0.0;
+      if (std::sscanf(rectangle, "%lf,%lf;%lf,%lf", &min_lon, &min_lat, &max_lon,
+                      &max_lat) == 4) {
+        g_latitude = (min_lat + max_lat) / 2.0;
+        g_longitude = (min_lon + max_lon) / 2.0;
+        g_have_coordinates = g_latitude > -90.0 && g_latitude < 90.0 &&
+                             g_longitude > -180.0 && g_longitude < 180.0;
+      }
+    }
+    if (!g_have_coordinates) {
+      ESP_LOGW(kTag, "IP lookup gave no usable rectangle; forecast will fail");
+    }
     ok = g_city[0] != '\0';
   } else {
     const char *info = json_text(root, "info");
@@ -358,54 +394,131 @@ bool resolve_location() {
   return ok;
 }
 
+// open-meteo reports a WMO weather code. The page draws from a small CJK
+// vocabulary, so each code maps to the closest phrase that vocabulary holds;
+// scripts/generate_fonts.sh builds the 28 px face from exactly this list.
+const char *wmo_condition(int code) {
+  if (code == 0 || code == 1) return "晴";
+  if (code == 2) return "多云";
+  if (code == 3) return "阴";
+  if (code == 45 || code == 48) return "雾";
+  if (code >= 51 && code <= 57) return "小雨";
+  if (code == 61) return "小雨";
+  if (code == 63) return "中雨";
+  if (code == 65) return "大雨";
+  if (code == 66 || code == 67) return "冻雨";
+  if (code == 71) return "小雪";
+  if (code == 73) return "中雪";
+  if (code == 75) return "大雪";
+  if (code == 77) return "雪";
+  if (code == 80) return "阵雨";
+  if (code == 81) return "中雨";
+  if (code == 82) return "强阵雨";
+  if (code == 85) return "阵雪";
+  if (code == 86) return "大雪";
+  if (code == 95) return "雷阵雨";
+  if (code == 96 || code == 99) return "雷暴";
+  return "多云";
+}
+
+// Beaufort wind force from metres per second. The page prints m/s now, but the
+// state struct still carries the force grade for the navigation bridge.
+int wind_power_from_speed(int mps) {
+  static const int kUpperBounds[] = {1, 3, 5, 8, 11, 14, 17, 21, 25, 29, 33, 37};
+  for (int i = 0; i < 12; ++i) {
+    if (mps <= kUpperBounds[i]) return i + 1;
+  }
+  return 12;
+}
+
 bool fetch_weather() {
+  if (!g_have_coordinates) return false;
+
   char url[320];
   std::snprintf(url, sizeof(url),
-                "https://restapi.amap.com/v3/weather/weatherInfo"
-                "?key=%s&city=%s&extensions=base&output=json",
-                CONFIG_MOTO_AMAP_KEY, g_adcode);
+                "https://api.open-meteo.com/v1/forecast"
+                "?latitude=%.4f&longitude=%.4f"
+                "&current=temperature_2m,relative_humidity_2m,weather_code,"
+                "wind_speed_10m"
+                "&daily=temperature_2m_max,temperature_2m_min"
+                "&timezone=Asia%%2FShanghai&forecast_days=1",
+                g_latitude, g_longitude);
   if (!http_get(url)) return false;
 
   cJSON *root = cJSON_Parse(g_body);
   if (root == nullptr) {
-    ESP_LOGW(kTag, "weather response is not valid JSON");
+    ESP_LOGW(kTag, "forecast response is not valid JSON");
     return false;
   }
 
   bool ok = false;
-  const cJSON *lives = cJSON_GetObjectItemCaseSensitive(root, "lives");
-  if (cJSON_IsArray(lives) && cJSON_GetArraySize(lives) > 0) {
-    const cJSON *live = cJSON_GetArrayItem(lives, 0);
-    const char *city = json_text(live, "city");
-    const char *weather = json_text(live, "weather");
-    const char *direction = json_text(live, "winddirection");
+  const cJSON *current = cJSON_GetObjectItemCaseSensitive(root, "current");
+  if (cJSON_IsObject(current)) {
+    const cJSON *temperature =
+        cJSON_GetObjectItemCaseSensitive(current, "temperature_2m");
+    if (cJSON_IsNumber(temperature)) {
+      int value = static_cast<int>(std::lround(temperature->valuedouble));
+      if (value < -40) value = -40;
+      if (value > 60) value = 60;
+      g_temperature = static_cast<int16_t>(value);
 
-    if (city != nullptr && city[0] != '\0') {
-      text_store_city(g_city, sizeof(g_city), city);
+      const cJSON *humidity =
+          cJSON_GetObjectItemCaseSensitive(current, "relative_humidity_2m");
+      if (cJSON_IsNumber(humidity)) {
+        int percent = static_cast<int>(std::lround(humidity->valuedouble));
+        if (percent < 0) percent = 0;
+        if (percent > 100) percent = 100;
+        g_humidity = static_cast<uint16_t>(percent);
+      }
+
+      const cJSON *wind =
+          cJSON_GetObjectItemCaseSensitive(current, "wind_speed_10m");
+      if (cJSON_IsNumber(wind)) {
+        int speed = static_cast<int>(std::lround(wind->valuedouble));
+        if (speed < 0) speed = 0;
+        if (speed > 60) speed = 60;
+        g_wind_speed = static_cast<uint8_t>(speed);
+        g_wind_power = static_cast<uint8_t>(wind_power_from_speed(speed));
+      }
+
+      const cJSON *code =
+          cJSON_GetObjectItemCaseSensitive(current, "weather_code");
+      if (cJSON_IsNumber(code)) {
+        text_store(g_condition, sizeof(g_condition),
+                   wmo_condition(static_cast<int>(code->valuedouble)));
+      }
+      ok = g_condition[0] != '\0' && std::strcmp(g_condition, "--") != 0;
     }
-    text_store(g_condition, sizeof(g_condition), weather);
-    text_store(g_wind_direction, sizeof(g_wind_direction), direction);
+  }
 
-    int temperature = leading_int(json_text(live, "temperature"));
-    if (temperature < -40) temperature = -40;
-    if (temperature > 60) temperature = 60;
-    g_temperature = static_cast<int16_t>(temperature);
+  const cJSON *daily = cJSON_GetObjectItemCaseSensitive(root, "daily");
+  if (cJSON_IsObject(daily)) {
+    const cJSON *maxima =
+        cJSON_GetObjectItemCaseSensitive(daily, "temperature_2m_max");
+    const cJSON *minima =
+        cJSON_GetObjectItemCaseSensitive(daily, "temperature_2m_min");
+    if (cJSON_IsArray(maxima) && cJSON_GetArraySize(maxima) > 0) {
+      const cJSON *first = cJSON_GetArrayItem(maxima, 0);
+      if (cJSON_IsNumber(first)) {
+        int value = static_cast<int>(std::lround(first->valuedouble));
+        if (value < -40) value = -40;
+        if (value > 60) value = 60;
+        g_temperature_max = static_cast<int16_t>(value);
+      }
+    }
+    if (cJSON_IsArray(minima) && cJSON_GetArraySize(minima) > 0) {
+      const cJSON *first = cJSON_GetArrayItem(minima, 0);
+      if (cJSON_IsNumber(first)) {
+        int value = static_cast<int>(std::lround(first->valuedouble));
+        if (value < -40) value = -40;
+        if (value > 60) value = 60;
+        g_temperature_min = static_cast<int16_t>(value);
+      }
+    }
+  }
 
-    int humidity = leading_int(json_text(live, "humidity"));
-    if (humidity < 0) humidity = 0;
-    if (humidity > 100) humidity = 100;
-    g_humidity = static_cast<uint16_t>(humidity);
-
-    int wind = leading_int(json_text(live, "windpower"));
-    if (wind < 0) wind = 0;
-    if (wind > 17) wind = 17;
-    g_wind_power = static_cast<uint8_t>(wind);
-
-    ok = g_condition[0] != '\0' && std::strcmp(g_condition, "--") != 0;
-  } else {
-    const char *info = json_text(root, "info");
-    ESP_LOGW(kTag, "weather lookup returned no reading: %s",
-             info != nullptr ? info : "unknown");
+  if (!ok) {
+    ESP_LOGW(kTag, "forecast returned no current reading");
   }
   cJSON_Delete(root);
   return ok;
@@ -436,8 +549,11 @@ void publish(bool online) {
   state.valid = g_have_reading ? 1 : 0;
   state.online = online ? 1 : 0;
   state.temperature_c = g_temperature;
+  state.temperature_max_c = g_temperature_max;
+  state.temperature_min_c = g_temperature_min;
   state.humidity_percent = g_humidity;
   state.wind_power = g_wind_power;
+  state.wind_speed_mps = g_wind_speed;
   state.age_minutes = g_have_reading && g_last_success_us != 0
                           ? static_cast<uint8_t>(
                                 (now_us() - g_last_success_us) / 60'000'000)

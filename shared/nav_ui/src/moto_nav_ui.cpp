@@ -41,6 +41,11 @@ constexpr lv_color_t kQuiet = LV_COLOR_MAKE(0x78, 0x7E, 0x7F);
 constexpr lv_color_t kSoft = LV_COLOR_MAKE(0xAE, 0xB2, 0xB0);
 constexpr lv_color_t kAmber = LV_COLOR_MAKE(0xE6, 0xC8, 0x4F);
 constexpr lv_color_t kRed = LV_COLOR_MAKE(0xFF, 0x4B, 0x43);
+// Today's low and high on the weather page. Brighter than the ring bands so
+// they stay legible as text, but the same hue family, so the colour still says
+// "cold" and "warm" without a legend.
+constexpr lv_color_t kColdRead = LV_COLOR_MAKE(0x4E, 0x8F, 0xE0);
+constexpr lv_color_t kHotRead = LV_COLOR_MAKE(0xE0, 0x8A, 0x3C);
 constexpr lv_color_t kGreen = LV_COLOR_MAKE(0x69, 0xD4, 0x94);
 constexpr double kPi = 3.14159265358979323846;
 constexpr int kCompassTickCount = 24;
@@ -74,6 +79,67 @@ constexpr int px(int value) {
 constexpr double px(double value) {
     return value * static_cast<double>(MOTO_UI_CANVAS_WIDTH) /
            static_cast<double>(kDesignWidth);
+}
+
+// Geometry of the weather dial, in the 360-unit design space that px() scales
+// to the 466 px panel. Modelled on a mechanical thermo-hygrometer: the outer
+// ring is temperature over -30..60 C, the inner lower ring is humidity over
+// 0..100 %, and both carry a colour band for cold / comfortable / hot.
+constexpr int kWeatherCenterX = 180;
+constexpr int kWeatherTempRadius = 144;
+constexpr int kWeatherTempWidth = 11;
+constexpr int kWeatherHumCenterY = 235;
+constexpr int kWeatherHumRadius = 60;
+constexpr int kWeatherHumWidth = 8;
+constexpr int kWeatherTempMinC = -30;
+constexpr int kWeatherTempMaxC = 60;
+// LVGL arc angles run clockwise from 3 o'clock. Temperature sweeps 150 -> 30
+// (240 deg through 12 o'clock), humidity 10 -> 170 (160 deg through 6 o'clock).
+constexpr double kWeatherTempStartDeg = 150.0;
+constexpr double kWeatherTempSpanDeg = 240.0;
+constexpr double kWeatherHumStartDeg = 170.0;
+constexpr double kWeatherHumSpanDeg = 160.0;
+
+double weather_temp_angle(int celsius) {
+    if(celsius < kWeatherTempMinC) celsius = kWeatherTempMinC;
+    if(celsius > kWeatherTempMaxC) celsius = kWeatherTempMaxC;
+    const double fraction = static_cast<double>(celsius - kWeatherTempMinC) /
+                            static_cast<double>(kWeatherTempMaxC -
+                                                kWeatherTempMinC);
+    return kWeatherTempStartDeg + fraction * kWeatherTempSpanDeg;
+}
+
+double weather_humidity_angle(int percent) {
+    if(percent < 0) percent = 0;
+    if(percent > 100) percent = 100;
+    return kWeatherHumStartDeg -
+           static_cast<double>(percent) * kWeatherHumSpanDeg / 100.0;
+}
+
+// Puts a marker on a ring. The marker is centred on the point, so half its
+// size is subtracted instead of relying on the label's own alignment.
+void place_weather_marker(lv_obj_t *marker, int center_y, int radius,
+                          double angle_deg) {
+    if(marker == nullptr) return;
+    const double rad = angle_deg * kPi / 180.0;
+    const double x = static_cast<double>(kWeatherCenterX) +
+                     static_cast<double>(radius) * std::cos(rad);
+    const double y = static_cast<double>(center_y) +
+                     static_cast<double>(radius) * std::sin(rad);
+    const int half = px(9) / 2;
+    lv_obj_set_pos(marker, static_cast<int>(px(x)) - half,
+                   static_cast<int>(px(y)) - half);
+}
+
+lv_obj_t *create_weather_marker(lv_obj_t *page, lv_color_t color) {
+    lv_obj_t *marker = lv_obj_create(page);
+    lv_obj_remove_style_all(marker);
+    lv_obj_clear_flag(marker, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(marker, px(9), px(9));
+    lv_obj_set_style_radius(marker, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(marker, color, 0);
+    lv_obj_set_style_bg_opa(marker, LV_OPA_COVER, 0);
+    return marker;
 }
 
 struct MapPolyline {
@@ -222,10 +288,20 @@ struct Ui {
     // screen has no weather sensor and no GNSS, and the city comes from the
     // access network's egress IP. Every label starts in the "--" waiting
     // layout so a swipe never lands on a fabricated reading.
+    //
+    // The page is a twin-ring dial modelled on a mechanical thermo-hygrometer:
+    // the outer ring is temperature, the inner lower ring is humidity, and the
+    // colour bands mark cold / comfortable / hot. The rings never change; only
+    // the two markers move, so a reading update touches four objects.
     lv_obj_t *weather_city = nullptr;
     lv_obj_t *weather_condition = nullptr;
+    lv_obj_t *weather_wind = nullptr;
     lv_obj_t *weather_temperature = nullptr;
-    lv_obj_t *weather_detail = nullptr;
+    lv_obj_t *weather_temp_max = nullptr;
+    lv_obj_t *weather_temp_min = nullptr;
+    lv_obj_t *weather_humidity = nullptr;
+    lv_obj_t *weather_temp_marker = nullptr;
+    lv_obj_t *weather_humidity_marker = nullptr;
     lv_obj_t *weather_status = nullptr;
 
     lv_obj_t *compass_heading = nullptr;
@@ -1651,24 +1727,51 @@ void update_weather(const moto_weather_state_t *state) {
                       has_text(state->condition) ? state->condition : "--");
 
     char temperature[12];
+    char humidity[8];
     if(state->valid) {
         // Negative temperatures must keep their sign; %d already does that.
         std::snprintf(temperature, sizeof(temperature), "%d°",
                       static_cast<int>(state->temperature_c));
+        std::snprintf(humidity, sizeof(humidity), "%u%%",
+                      static_cast<unsigned>(state->humidity_percent));
     } else {
         std::snprintf(temperature, sizeof(temperature), "--");
+        std::snprintf(humidity, sizeof(humidity), "--");
     }
     lv_label_set_text(ui.weather_temperature, temperature);
+    lv_label_set_text(ui.weather_humidity, humidity);
 
-    char detail[48];
+    char low[12];
+    char high[12];
+    char wind[16];
     if(state->valid) {
-        std::snprintf(detail, sizeof(detail), "湿度 %u%%  风力 %u级",
-                      static_cast<unsigned>(state->humidity_percent),
-                      static_cast<unsigned>(state->wind_power));
+        std::snprintf(low, sizeof(low), "%d°",
+                      static_cast<int>(state->temperature_min_c));
+        std::snprintf(high, sizeof(high), "%d°",
+                      static_cast<int>(state->temperature_max_c));
+        std::snprintf(wind, sizeof(wind), "%u m/s",
+                      static_cast<unsigned>(state->wind_speed_mps));
     } else {
-        std::snprintf(detail, sizeof(detail), "湿度 --  风力 --");
+        std::snprintf(low, sizeof(low), "--");
+        std::snprintf(high, sizeof(high), "--");
+        std::snprintf(wind, sizeof(wind), "--");
     }
-    lv_label_set_text(ui.weather_detail, detail);
+    lv_label_set_text(ui.weather_temp_min, low);
+    lv_label_set_text(ui.weather_temp_max, high);
+    lv_label_set_text(ui.weather_wind, wind);
+
+    // Without a reading the markers rest at the low end of each scale instead
+    // of pointing at a value that was never measured.
+    place_weather_marker(ui.weather_temp_marker, kWeatherCenterX,
+                         kWeatherTempRadius,
+                         weather_temp_angle(state->valid
+                                                ? state->temperature_c
+                                                : kWeatherTempMinC));
+    place_weather_marker(ui.weather_humidity_marker, kWeatherHumCenterY,
+                         kWeatherHumRadius,
+                         weather_humidity_angle(state->valid
+                                                    ? state->humidity_percent
+                                                    : 0));
 
     lv_label_set_text(ui.weather_status,
                       has_text(state->status) ? state->status : "");
@@ -1920,35 +2023,249 @@ void create_navigation_page() {
 void create_weather_page() {
     lv_obj_t *page = ui.pages[MOTO_UI_PAGE_WEATHER];
 
+    // The dial is one pre-rendered bitmap, not a stack of LVGL arcs. Ten
+    // full-size lv_arc objects made the panel redraw every arc segment on every
+    // frame and the frame rate collapsed from 25 to 0.2 fps. Drawing the static
+    // dial once into a canvas leaves the per-frame cost at a single image blit
+    // plus the two markers that actually move.
+    constexpr int kCanvasSize = MOTO_UI_CANVAS_WIDTH;
+    static void *canvas_buffer = nullptr;
+    if(canvas_buffer == nullptr) {
+        canvas_buffer = lv_malloc(static_cast<std::size_t>(kCanvasSize) *
+                                  kCanvasSize * 2);
+        if(canvas_buffer == nullptr) return;
+    }
+
+    lv_obj_t *canvas = lv_canvas_create(page);
+    lv_obj_set_pos(canvas, 0, 0);
+    lv_canvas_set_buffer(canvas, canvas_buffer, kCanvasSize, kCanvasSize,
+                         LV_COLOR_FORMAT_RGB565);
+    lv_canvas_fill_bg(canvas, kBlack, LV_OPA_COVER);
+
+    lv_layer_t layer;
+    lv_canvas_init_layer(canvas, &layer);
+
+    const int temp_cx = px(kWeatherCenterX);
+    const int temp_cy = px(kWeatherCenterX);
+    const int hum_cy = px(kWeatherHumCenterY);
+    const int temp_radius = px(kWeatherTempRadius);
+    const int hum_radius = px(kWeatherHumRadius);
+    const int temp_width = px(kWeatherTempWidth);
+    const int hum_width = px(kWeatherHumWidth);
+
+    const lv_color_t cold = LV_COLOR_MAKE(0x2F, 0x5F, 0xBF);
+    const lv_color_t mild = LV_COLOR_MAKE(0x3E, 0x9B, 0x57);
+    const lv_color_t hot = LV_COLOR_MAKE(0xB4, 0x55, 0x3C);
+
+    // The descriptor radius is the outer edge, so half the stroke is added to
+    // keep the painted band centred on the design radius.
+    const auto draw_band = [&](int center_y, int radius, int width,
+                               int start_deg, int end_deg, lv_color_t color) {
+        lv_draw_arc_dsc_t dsc;
+        lv_draw_arc_dsc_init(&dsc);
+        dsc.color = color;
+        dsc.width = width;
+        dsc.rounded = 0;
+        dsc.opa = LV_OPA_COVER;
+        dsc.center.x = static_cast<lv_coord_t>(temp_cx);
+        dsc.center.y = static_cast<lv_coord_t>(center_y);
+        dsc.radius = static_cast<std::uint16_t>(radius + width / 2);
+        dsc.start_angle = start_deg;
+        dsc.end_angle = end_deg;
+        lv_draw_arc(&layer, &dsc);
+    };
+
+    const auto draw_segment = [&](double x1, double y1, double x2, double y2,
+                                  lv_color_t color, int width) {
+        lv_draw_line_dsc_t dsc;
+        lv_draw_line_dsc_init(&dsc);
+        dsc.color = color;
+        dsc.width = width;
+        dsc.opa = LV_OPA_COVER;
+        dsc.round_start = 0;
+        dsc.round_end = 0;
+        dsc.p1.x = static_cast<lv_value_precise_t>(px(x1));
+        dsc.p1.y = static_cast<lv_value_precise_t>(px(y1));
+        dsc.p2.x = static_cast<lv_value_precise_t>(px(x2));
+        dsc.p2.y = static_cast<lv_value_precise_t>(px(y2));
+        lv_draw_line(&layer, &dsc);
+    };
+
+    const auto draw_number = [&](double center_x, double center_y,
+                                 const char *text) {
+        lv_draw_label_dsc_t dsc;
+        lv_draw_label_dsc_init(&dsc);
+        // dsc.text is what actually gets drawn; font/colour alone render
+        // nothing. Leaving it unset is why the scale numbers were missing while
+        // the ticks and bands - drawn with lv_draw_line/arc - came out fine.
+        dsc.text = text;
+        dsc.color = kQuiet;
+        dsc.font = &lv_font_montserrat_14;
+        dsc.align = LV_TEXT_ALIGN_CENTER;
+        lv_area_t area;
+        area.x1 = static_cast<lv_coord_t>(px(center_x) - px(18));
+        area.y1 = static_cast<lv_coord_t>(px(center_y) - px(9));
+        area.x2 = static_cast<lv_coord_t>(px(center_x) + px(18));
+        area.y2 = static_cast<lv_coord_t>(px(center_y) + px(9));
+        lv_draw_label(&layer, &dsc, &area);
+    };
+
+    // The temperature track runs 150 -> 30, which crosses 0. lv_draw_arc feeds
+    // the angles straight into an angle mask that expects start < end, so a
+    // wrapping range paints nothing at all - that is why the outer ring was
+    // missing while every colour band (all inside 0..360) drew fine. Split the
+    // wrap into two segments; the 0.1 degree seam at 3 o'clock is invisible.
+    draw_band(temp_cy, temp_radius, temp_width, 150, 359.9, kGraphite);
+    draw_band(temp_cy, temp_radius, temp_width, 0, 30, kGraphite);
+    draw_band(temp_cy, temp_radius, temp_width, 176, 256, cold);
+    draw_band(temp_cy, temp_radius, temp_width, 272, 300, mild);
+    draw_band(temp_cy, temp_radius, temp_width, 310, 350, hot);
+
+    // The bands used to be separated by bare track. lv_draw_arc has no
+    // gradient, so the two seams are painted as short arcs whose colour is
+    // interpolated step by step; at half a degree per step the banding is below
+    // what the panel can show. This is one-off canvas work, not per-frame.
+    const auto draw_gradient = [&](int center_y, int radius, int width,
+                                   double start_deg, double end_deg,
+                                   lv_color_t from, lv_color_t to) {
+        constexpr double kStep = 0.5;
+        for (double angle = start_deg; angle < end_deg; angle += kStep) {
+            double next = angle + kStep * 1.5;  // overlap so steps join cleanly
+            if (next > end_deg) next = end_deg;
+            const float t = static_cast<float>((angle - start_deg) /
+                                               (end_deg - start_deg));
+            lv_draw_arc_dsc_t dsc;
+            lv_draw_arc_dsc_init(&dsc);
+            dsc.color = lv_color_mix(to, from,
+                                     static_cast<std::uint8_t>(t * 255.0f));
+            dsc.width = width;
+            dsc.rounded = 0;
+            dsc.opa = LV_OPA_COVER;
+            dsc.center.x = static_cast<lv_coord_t>(temp_cx);
+            dsc.center.y = static_cast<lv_coord_t>(center_y);
+            dsc.radius = static_cast<std::uint16_t>(radius + width / 2);
+            dsc.start_angle = angle;
+            dsc.end_angle = next;
+            lv_draw_arc(&layer, &dsc);
+        }
+    };
+
+    draw_gradient(temp_cy, temp_radius, temp_width, 256, 272, cold, mild);
+    draw_gradient(temp_cy, temp_radius, temp_width, 300, 310, mild, hot);
+
+    draw_band(hum_cy, hum_radius, hum_width, 10, 170, kGraphite);
+    draw_band(hum_cy, hum_radius, hum_width, 114, 170, hot);
+    draw_band(hum_cy, hum_radius, hum_width, 58, 106, mild);
+    draw_band(hum_cy, hum_radius, hum_width, 10, 50, cold);
+
+    static const char *const temp_tick_text[10] = {"-30", "-20", "-10", "0",
+                                                   "10",  "20",  "30",  "40",
+                                                   "50",  "60"};
+    for(int i = 0; i < 10; ++i) {
+        const int value = kWeatherTempMinC + i * 10;
+        const double angle = weather_temp_angle(value) * kPi / 180.0;
+        const double cos_a = std::cos(angle);
+        const double sin_a = std::sin(angle);
+        const double inner = static_cast<double>(kWeatherTempRadius) + 8;
+        const double outer = static_cast<double>(kWeatherTempRadius) + 16;
+        draw_segment(static_cast<double>(kWeatherCenterX) + cos_a * inner,
+                     static_cast<double>(kWeatherCenterX) + sin_a * inner,
+                     static_cast<double>(kWeatherCenterX) + cos_a * outer,
+                     static_cast<double>(kWeatherCenterX) + sin_a * outer,
+                     kQuiet, px(1));
+        draw_number(static_cast<double>(kWeatherCenterX) + cos_a * (outer + 9),
+                    static_cast<double>(kWeatherCenterX) + sin_a * (outer + 9),
+                    temp_tick_text[i]);
+    }
+
+    static const char *const hum_tick_text[6] = {"0", "20", "40",
+                                                 "60", "80", "100"};
+    for(int i = 0; i < 6; ++i) {
+        const int percent = i * 20;
+        const double angle = weather_humidity_angle(percent) * kPi / 180.0;
+        const double cos_a = std::cos(angle);
+        const double sin_a = std::sin(angle);
+        const double inner = static_cast<double>(kWeatherHumRadius) + 7;
+        const double outer = static_cast<double>(kWeatherHumRadius) + 13;
+        draw_segment(static_cast<double>(kWeatherCenterX) + cos_a * inner,
+                     static_cast<double>(kWeatherHumCenterY) + sin_a * inner,
+                     static_cast<double>(kWeatherCenterX) + cos_a * outer,
+                     static_cast<double>(kWeatherHumCenterY) + sin_a * outer,
+                     kQuiet, px(1));
+        draw_number(static_cast<double>(kWeatherCenterX) + cos_a * (outer + 8),
+                    static_cast<double>(kWeatherHumCenterY) + sin_a * (outer + 8),
+                    hum_tick_text[i]);
+    }
+
+    lv_canvas_finish_layer(canvas, &layer);
+    lv_obj_clear_flag(canvas, LV_OBJ_FLAG_CLICKABLE);
+
+    ui.weather_temp_marker = create_weather_marker(page, kWhite);
+    ui.weather_humidity_marker = create_weather_marker(page, kWhite);
+
     // City at the top, where the eye lands first when the page appears. CJK
     // glyphs are already full-width, so the latin letter spacing used
     // elsewhere would push the characters apart; keep it at zero.
-    ui.weather_city = make_label(page, &moto_font_cn_16, kQuiet, "--");
+    ui.weather_city = make_label(page, &moto_font_cn_28, kSoft, "--");
     lv_obj_set_style_text_letter_space(ui.weather_city, 0, 0);
-    lv_obj_align(ui.weather_city, LV_ALIGN_TOP_MID, 0, px(48));
+    lv_obj_align(ui.weather_city, LV_ALIGN_CENTER, 0, px(-101));
 
-    ui.weather_condition = make_label(page, &moto_font_cn_20, kAmber,
-                                      "--");
+    // Condition and wind share one row: the phrase is the headline, the speed
+    // sits beside it a size smaller. A flex row keeps the pair centred as the
+    // phrase grows from "晴" to "雷阵雨".
+    lv_obj_t *condition_row = lv_obj_create(page);
+    lv_obj_remove_style_all(condition_row);
+    lv_obj_clear_flag(condition_row, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(condition_row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_all(condition_row, 0, 0);
+    lv_obj_set_style_pad_column(condition_row, px(30), 0);
+    lv_obj_set_flex_flow(condition_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(condition_row, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_align(condition_row, LV_ALIGN_CENTER, 0, px(-62));
+
+    ui.weather_condition =
+        make_label(condition_row, &moto_font_cn_28, kAmber, "--");
     lv_obj_set_style_text_letter_space(ui.weather_condition, 0, 0);
-    lv_obj_align(ui.weather_condition, LV_ALIGN_CENTER, 0, px(-66));
 
-    // The temperature owns the centre at the same 48 px weight as the compass
-    // heading and the altitude readout, so all three instruments read alike.
+    ui.weather_wind =
+        make_label(condition_row, &lv_font_montserrat_24, kSoft, "--");
+    lv_obj_set_style_text_letter_space(ui.weather_wind, 0, 0);
+
+    // Today's low and high flank the current reading at the condition's size,
+    // so the three numbers read as one scale. 78 units each side is far enough
+    // to separate them from the hero number without crowding the ring: wider
+    // pushed them into the arc, tighter made the three numbers merge.
+    ui.weather_temp_min =
+        make_label(page, &lv_font_montserrat_28, kColdRead, "--");
+    lv_obj_align(ui.weather_temp_min, LV_ALIGN_CENTER, px(-78), px(-14));
+
+    ui.weather_temp_max =
+        make_label(page, &lv_font_montserrat_28, kHotRead, "--");
+    lv_obj_align(ui.weather_temp_max, LV_ALIGN_CENTER, px(78), px(-14));
+
+    // The reading keeps the 48 px weight shared by the compass heading and the
+    // altitude readout, so all three instruments read alike. The degree sign
+    // rides along in the same face instead of a second label, which would have
+    // to be repositioned every time -10 becomes 100.
     ui.weather_temperature = make_label(page, &lv_font_montserrat_48, kWhite,
                                         "--");
-    lv_obj_align(ui.weather_temperature, LV_ALIGN_CENTER, 0, px(0));
+    lv_obj_align(ui.weather_temperature, LV_ALIGN_CENTER, 0, px(-14));
 
-    ui.weather_detail = make_label(page, &moto_font_cn_16, kQuiet,
-                                   "湿度 --  风力 --");
-    lv_obj_set_style_text_letter_space(ui.weather_detail, 0, 0);
-    lv_obj_align(ui.weather_detail, LV_ALIGN_CENTER, 0, px(58));
+    ui.weather_humidity = make_label(page, &lv_font_montserrat_28, kSoft, "--");
+    lv_obj_align(ui.weather_humidity, LV_ALIGN_CENTER, 0, px(58));
 
-    // Staleness lives at the bottom, far from the number, so a confident
+    // Staleness lives at the bottom, far from the numbers, so a confident
     // reading is never mistaken for a value that stopped updating hours ago.
     ui.weather_status = make_label(page, &moto_font_cn_16, kQuiet,
                                    "等待网络");
     lv_obj_set_style_text_letter_space(ui.weather_status, 0, 0);
-    lv_obj_align(ui.weather_status, LV_ALIGN_BOTTOM_MID, 0, px(-49));
+    lv_obj_align(ui.weather_status, LV_ALIGN_BOTTOM_MID, 0, px(-30));
+
+    place_weather_marker(ui.weather_temp_marker, kWeatherCenterX,
+                         kWeatherTempRadius, weather_temp_angle(20));
+    place_weather_marker(ui.weather_humidity_marker, kWeatherHumCenterY,
+                         kWeatherHumRadius, weather_humidity_angle(45));
 }
 
 void create_compass_page() {

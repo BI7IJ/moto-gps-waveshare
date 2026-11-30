@@ -166,8 +166,15 @@ typedef struct {
        good reading visible and only the staleness line changes. */
     uint8_t online;
     int16_t temperature_c;
+    /* Today's high and low, drawn either side of the current reading. Both are
+       0 until the daily forecast arrives, and the page then shows "--". */
+    int16_t temperature_max_c;
+    int16_t temperature_min_c;
     uint16_t humidity_percent;
     uint8_t wind_power;
+    /* Wind speed in metres per second, rounded. 0 is a valid reading (calm), so
+       the page keys the placeholder off `valid` instead of the value. */
+    uint8_t wind_speed_mps;
     /* Minutes since the last successful fetch, saturating at 255. */
     uint8_t age_minutes;
     const char *city;

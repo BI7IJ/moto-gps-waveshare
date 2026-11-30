@@ -1,7 +1,7 @@
 /*******************************************************************************
  * Size: 20 px
  * Bpp: 4
- * Opts: --font third_party/lvgl/scripts/built_in_font/SourceHanSansSC-Normal.otf --size 20 --bpp 4 --format lvgl --no-compress --symbols 晴多云阴雨雪雷阵雾霾风沙尘浮扬暴特强小中大冰冻雹霜露夹转凉炎热寒伴有到 -r 0x20-0x7E -o shared/nav_ui/assets/moto_font_cn_20.c
+ * Opts: --font D:/esp/projects/moto-gps/third_party/lvgl/scripts/built_in_font/SourceHanSansSC-Normal.otf --size 20 --bpp 4 --format lvgl --no-compress --symbols 晴多云阴雨雪雷阵雾霾风沙尘浮扬暴特强小中大冰冻雹霜露夹转凉炎热寒伴有到 -r 0x20-0x7E -o D:/esp/projects/moto-gps/shared/nav_ui/assets/moto_font_cn_20.c
  ******************************************************************************/
 
 #ifdef LV_LVGL_H_INCLUDE_SIMPLE
