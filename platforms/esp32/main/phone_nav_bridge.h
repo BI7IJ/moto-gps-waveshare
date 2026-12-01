@@ -127,4 +127,12 @@ class PhoneNavBridge {
   moto::nav::NavSnapshot snapshot_before_demo_{};
   std::uint64_t demo_started_ms_ = 0;
   bool demo_active_ = false;
+  // Navigation-frame watchdog. A connected phone that never starts navigating
+  // otherwise leaves the compass page at zero. The built-in demo fixture acts
+  // as a fallback until a real frame arrives; a manual demo toggle suppresses
+  // the automatic path for the current link.
+  std::uint64_t link_since_ms_ = 0;
+  std::uint64_t last_nav_frame_ms_ = 0;
+  bool fallback_auto_ = false;
+  bool fallback_suppressed_ = false;
 };

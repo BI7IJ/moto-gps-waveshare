@@ -372,8 +372,11 @@ extern "C" void app_main(void) {
 
   // Demo generation fills the retained snapshot in place, but geometry and
   // LVGL projection still use deeper C++ call frames than a trivial task.
-  // Both stacks live in PSRAM to leave internal RAM to the radio drivers.
-  if (create_task_in_psram(demo_tick_task, "moto_demo", 6'144, &phone_bridge,
+  // The 6 KiB stack survived manual demos only because they were short; with
+  // the watchdog auto-enabling the fallback for a whole ride, 6 KiB overflows
+  // on the first deep projection. Double it; the stack lives in PSRAM, so
+  // internal RAM stays available to the radio drivers.
+  if (create_task_in_psram(demo_tick_task, "moto_demo", 12'288, &phone_bridge,
                            2) == nullptr) {
     ESP_LOGW(kTag, "navigation demo task could not start");
   }

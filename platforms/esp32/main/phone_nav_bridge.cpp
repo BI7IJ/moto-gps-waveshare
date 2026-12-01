@@ -22,6 +22,11 @@ constexpr double kPi = 3.14159265358979323846;
 // so a physical-device check sees both the road context and a maneuver quickly.
 constexpr double kDemoRouteStartM = 0.0;
 constexpr double kDemoSpeedMps = 12.0;
+// A connected phone that stays in a non-navigating state sends no snapshots,
+// which leaves the compass page without speed or heading. Mirror the weather
+// page's fallback: after this long without a real frame, drive the UI from the
+// built-in demo fixture until a live frame arrives and takes over again.
+constexpr std::uint64_t kNavFallbackTimeoutMs = 8'000;
 
 struct DemoPose {
   moto::nav::Gcj02Point point{};
@@ -334,8 +339,24 @@ void PhoneNavBridge::on_link_state(bool active) {
                                   : MOTO_UI_PHONE_OFFLINE;
     auto& phone_snapshot = phone_snapshot_locked();
     if (active) {
+      // Start a fresh watchdog window on every link; no frame from the last
+      // session may count against this one.
+      link_since_ms_ = monotonic_ms();
+      last_nav_frame_ms_ = 0;
+      fallback_suppressed_ = false;
       phone_snapshot.network = moto::nav::NetworkState::Connecting;
     } else {
+      if (demo_active_ && fallback_auto_) {
+        // Only an automatic fallback follows the link down. A demo the rider
+        // started by hand survives a phone disconnect.
+        snapshot_ = snapshot_before_demo_;
+        demo_active_ = false;
+        fallback_auto_ = false;
+        demo_started_ms_ = 0;
+      }
+      link_since_ms_ = 0;
+      last_nav_frame_ms_ = 0;
+      fallback_suppressed_ = false;
       phone_session_id_ = 0;
       phone_snapshot.network = moto::nav::NetworkState::Offline;
       phone_snapshot.gnss_stale = true;
@@ -475,7 +496,25 @@ void PhoneNavBridge::fill_demo_snapshot(moto::nav::NavSnapshot& output,
 void PhoneNavBridge::update_demo(std::uint64_t now_ms) {
   {
     const std::lock_guard<std::mutex> lock(state_mutex_);
-    if (!demo_active_) return;
+    if (!demo_active_) {
+      const std::uint64_t reference_ms =
+          last_nav_frame_ms_ != 0 ? last_nav_frame_ms_ : link_since_ms_;
+      if (!link_active_ || fallback_suppressed_ || reference_ms == 0 ||
+          now_ms < reference_ms ||
+          now_ms - reference_ms < kNavFallbackTimeoutMs) {
+        return;
+      }
+      // No navigation frame since the phone attached (or since the last one).
+      // Use the built-in fixture so the compass page has speed and heading;
+      // consume_navigation() restores live data as soon as it arrives.
+      ESP_LOGW(kTag, "no nav frame for %u ms; using demo fallback",
+               static_cast<unsigned>(now_ms - reference_ms));
+      snapshot_before_demo_ = snapshot_;
+      demo_active_ = true;
+      fallback_auto_ = true;
+      demo_started_ms_ = now_ms;
+      fill_demo_snapshot(snapshot_, 0);
+    }
     const std::uint64_t elapsed_ms = now_ms >= demo_started_ms_
                                          ? now_ms - demo_started_ms_
                                          : 0;
@@ -496,6 +535,7 @@ void PhoneNavBridge::set_demo_active(bool active) {
     } else {
       snapshot_ = snapshot_before_demo_;
       demo_started_ms_ = 0;
+      fallback_auto_ = false;
     }
   }
   present_navigation();
@@ -616,8 +656,13 @@ void PhoneNavBridge::consume_navigation(
     if (demo_active_) {
       snapshot_ = snapshot_before_demo_;
       demo_active_ = false;
+      fallback_auto_ = false;
       demo_started_ms_ = 0;
+      ESP_LOGI(kTag, "live nav frame arrived; leaving demo fallback");
     }
+    // Successive frames keep pushing the watchdog forward, so a live session
+    // that stalls mid-ride also falls back instead of freezing at stale data.
+    last_nav_frame_ms_ = monotonic_ms();
     auto& phone_snapshot = phone_snapshot_locked();
     // Receiving a valid navigation snapshot proves that the two-phase
     // protocol session is usable even if a reordered Ready frame was not
@@ -1066,7 +1111,14 @@ void PhoneNavBridge::music_command(moto_music_command_t command,
 }
 
 void PhoneNavBridge::demo_changed(uint8_t enabled, void* context) {
-  static_cast<PhoneNavBridge*>(context)->set_demo_active(enabled != 0U);
+  auto* self = static_cast<PhoneNavBridge*>(context);
+  if (enabled == 0U) {
+    // A rider who switches the demo off means it for this link; do not let the
+    // watchdog switch it back on behind their back. Reconnecting clears it.
+    const std::lock_guard<std::mutex> lock(self->state_mutex_);
+    self->fallback_suppressed_ = true;
+  }
+  self->set_demo_active(enabled != 0U);
 }
 
 void PhoneNavBridge::send_page_command(moto_ui_page_t page) {
