@@ -384,7 +384,11 @@ extern "C" void app_main(void) {
       nullptr) {
     ESP_LOGW(kTag, "PWR long-hold task could not start");
   }
-  if (create_task_in_psram(boot_button_task, "moto_boot", 2'048, nullptr, 3) ==
+  // The BOOT handler turns the page inline, so it inherits the full
+  // page-changed -> navigation present -> map projection call chain. With the
+  // demo fallback running that chain overflowed the original 2 KiB stack on
+  // the first short press. Match the demo renderer's PSRAM-backed stack.
+  if (create_task_in_psram(boot_button_task, "moto_boot", 12'288, nullptr, 3) ==
       nullptr) {
     ESP_LOGW(kTag, "BOOT short-press task could not start");
   }

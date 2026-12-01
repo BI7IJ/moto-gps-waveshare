@@ -407,6 +407,13 @@ void PhoneNavBridge::on_imu_sample(float heading_rate_dps,
 
 void PhoneNavBridge::fill_demo_snapshot(moto::nav::NavSnapshot& output,
                                         std::uint64_t elapsed_ms) {
+  // This fixture is regenerated at 40 Hz. page_changed() records the rider's
+  // chosen page in output.display_page, so resetting it to Navigation here
+  // would yank them back to the nav page within 25 ms of every BOOT tap or
+  // swipe. Keep the selection: the demo supplies speed/heading only, never
+  // page navigation. A real phone frame still owns display_page once it
+  // arrives via consume_navigation().
+  const moto::nav::DisplayPage selected_page = output.display_page;
   constexpr std::uint64_t kArrivalHoldMs = 2'200;
   const double route_distance_m = demo_route_distance();
   const std::uint64_t moving_ms = static_cast<std::uint64_t>(
@@ -427,7 +434,7 @@ void PhoneNavBridge::fill_demo_snapshot(moto::nav::NavSnapshot& output,
   output.state = arrived ? moto::nav::NavState::Arrived
                          : moto::nav::NavState::Navigating;
   output.network = moto::nav::NetworkState::Online;
-  output.display_page = moto::nav::DisplayPage::Navigation;
+  output.display_page = selected_page;
   output.has_destination = true;
   output.has_usable_fix = true;
   output.gnss_stale = false;

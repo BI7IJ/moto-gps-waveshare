@@ -89,8 +89,10 @@ cd /d/esp/projects/moto-gps/tools
 | 12:35 | BOOT 键功能化：GPIO0 低有效，30–800 ms 短按前进一页并循环；长按不翻页，长按与双击动作待定；滑动翻页逻辑抽成 `moto_nav_ui_step_page()` 共用 | 3,211,184 B；启动日志 `BOOT ready: GPIO0 active low, short press turns page`；12:47 老板确认短按翻页功能正常 |
 | 15:35 | 天气页定位兜底：高德返回 OK 但字段全空时改用 ip-api.com 取城市与坐标 | 3,212,128 B；串口 `fallback IP lookup: 郴州 25.8435,113.0538` → `郴州 晴 27 C, humidity 50%, wind 3 m/s` |
 | 15:50 | 罗盘页导航帧兜底：手机连上但 8 s 无 NavigationSnapshot 时自动启用内置 demo 路线供速度与航向；真实帧到达自动让位；`moto_demo` 栈 6144→12288 B | 3,212,544 B；串口 `no nav frame for 8005 ms; using demo fallback`，45 s 无栈溢出与重启 |
+| 16:06 | BOOT 翻页栈溢出修复：`moto_boot` 栈 2048→12288 B（PSRAM）；短按回调继承完整导航投影调用链，2 KiB 溢出导致操作即重启 | 3,212,544 B；4 次短按（120–180 ms）全部识别，无栈溢出、无 `Rebooting` |
+| 16:20 | 翻页被拉回修复：`fill_demo_snapshot()` 不再写死 `display_page=Navigation`，保留 `page_changed()` 写入的用户选页；demo 只供速度与航向，不夺页面控制权 | 3,212,560 B；BOOT 与滑动翻页均正常并保持，老板现场验收通过 |
 
 对应源码：`platforms/esp32/main/app_main.cpp`、`board_port_waveshare_1_75c.cpp`、`board_port.h`、`phone_nav_bridge.cpp/.h`、`wifi_weather.cpp`、`shared/nav_ui/src/moto_nav_ui.cpp`、`shared/nav_ui/include/moto_nav_ui.h`。
-验证日志：`D:\工作AGENT\2026-12-01-11-38-57\.embeddedskills\logs\serial\boot-key-2026-12-01.log`、`weather-fallback-2026-12-01.log`、`nav-frame-fallback-2026-12-01.log`。
+验证日志：`D:\工作AGENT\2026-12-01-11-38-57\.embeddedskills\logs\serial\boot-key-2026-12-01.log`、`weather-fallback-2026-12-01.log`、`nav-frame-fallback-2026-12-01.log`、`operational-restart-raw-2026-12-01.log`、`boot-stack-fix-2026-12-01.log`、`page-turn-fix-raw-2026-12-01.log`。
 
 注意：罗盘页兜底数据是设备内置演示路线（速度约 12 m/s、航向沿路线），UI 会显示"演示模式"；它不是实时速度与绝对航向，手机 App 开始推送真实导航帧后会自动切回真实数据。
