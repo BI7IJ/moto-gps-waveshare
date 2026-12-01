@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -119,6 +120,13 @@ enum class MessageType : std::uint8_t {
   AltitudeState = 0x15,
   LocationFix = 0x16,
   RiderTelemetry = 0x17,
+  SensorFix = 0x18,
+  MotionRaw = 0x19,
+  MotionFused = 0x1A,
+  BarometerState = 0x1B,
+  PedometerState = 0x1C,
+  ActivityState = 0x1D,
+  EnvironmentState = 0x1E,
   DeviceCommand = 0x20,
 };
 
@@ -610,6 +618,254 @@ struct RiderTelemetry {
 
 constexpr std::uint16_t kTelemetryMaxHeadingCdeg = 36'000;
 
+// ---------------------------------------------------------------------------
+// Full-rate phone sensor stream (0x18-0x1E). Every struct opens with a flag
+// word; a cleared flag means the phone does not know that field and the device
+// must keep whatever it had. All values are fixed point so no endianness or
+// floating-point ABI leaks onto the wire. A phone that only sends
+// RiderTelemetry stays valid; these frames are additive.
+// ---------------------------------------------------------------------------
+
+enum class FixFlag : std::uint16_t {
+  FixHasAltitude = 1U << 0U,
+  FixHasVerticalAccuracy = 1U << 1U,
+  FixHasSpeedAccuracy = 1U << 2U,
+  FixHasCourseAccuracy = 1U << 3U,
+  FixHasFloor = 1U << 4U,
+  FixHasTimestamp = 1U << 5U,
+  FixHasTrueHeading = 1U << 6U,
+  FixHasMagneticHeading = 1U << 7U,
+  FixHasMagneticField = 1U << 8U,
+};
+
+constexpr std::uint16_t kKnownFixFlags =
+    static_cast<std::uint16_t>(FixFlag::FixHasAltitude) |
+    static_cast<std::uint16_t>(FixFlag::FixHasVerticalAccuracy) |
+    static_cast<std::uint16_t>(FixFlag::FixHasSpeedAccuracy) |
+    static_cast<std::uint16_t>(FixFlag::FixHasCourseAccuracy) |
+    static_cast<std::uint16_t>(FixFlag::FixHasFloor) |
+    static_cast<std::uint16_t>(FixFlag::FixHasTimestamp) |
+    static_cast<std::uint16_t>(FixFlag::FixHasTrueHeading) |
+    static_cast<std::uint16_t>(FixFlag::FixHasMagneticHeading) |
+    static_cast<std::uint16_t>(FixFlag::FixHasMagneticField);
+
+// How the phone obtained a fix. iOS does not expose GNSS/Wi-Fi/cell directly;
+// the phone reports the value it inferred and the raw "simulated" and
+// "accessory" facts separately, so the device can decide how much to trust it.
+enum class FixSource : std::uint8_t {
+  Unknown = 0,
+  Gnss = 1,
+  Wifi = 2,
+  Cell = 3,
+  Accessory = 4,
+  Simulated = 5,
+};
+
+// Location detail that RiderTelemetry leaves out: altitude, the accuracy of
+// every measurement, the fix time, the floor, both phone headings and the raw
+// magnetometer vector from CLHeading. Altitudes are decimetres, speed is
+// centimetres per second (negative = unknown), headings and course are
+// centidegrees in [0, 36000) (a course is known exactly when FixHasCourseAccuracy
+// is set), heading accuracy is whole degrees, the magnetic vector is tenths of
+// a microtesla and the timestamp is Unix seconds (UTC).
+struct SensorFix {
+  CoordinateSystem coordinate_system = CoordinateSystem::Wgs84;
+  GeoPointE6 point;
+  std::uint16_t flags = 0;
+  std::int32_t altitude_dm = 0;
+  std::uint16_t vertical_accuracy_dm = 0;
+  std::int16_t speed_cms = 0;
+  std::uint16_t speed_accuracy_cms = 0;
+  std::uint16_t course_cdeg = 0;
+  std::uint16_t course_accuracy_cdeg = 0;
+  std::int16_t floor = 0;
+  FixSource source = FixSource::Unknown;
+  std::uint32_t timestamp_s = 0;
+  std::uint16_t true_heading_cdeg = 0;
+  std::uint16_t magnetic_heading_cdeg = 0;
+  std::uint8_t heading_accuracy_deg = 0;
+  std::int16_t magnetic_field_x = 0;
+  std::int16_t magnetic_field_y = 0;
+  std::int16_t magnetic_field_z = 0;
+
+  bool operator==(const SensorFix& rhs) const noexcept;
+};
+
+constexpr std::uint16_t kFixMaxHeadingCdeg = 36'000;
+
+enum class RawMotionFlag : std::uint16_t {
+  RawHasAcceleration = 1U << 0U,
+  RawHasRotation = 1U << 1U,
+  RawHasMagnetometer = 1U << 2U,
+};
+
+constexpr std::uint16_t kKnownRawMotionFlags =
+    static_cast<std::uint16_t>(RawMotionFlag::RawHasAcceleration) |
+    static_cast<std::uint16_t>(RawMotionFlag::RawHasRotation) |
+    static_cast<std::uint16_t>(RawMotionFlag::RawHasMagnetometer);
+
+// Unfiltered Core Motion data in the phone's body frame: acceleration in
+// milli-g, rotation rate in tenths of a degree per second and the raw
+// magnetometer in tenths of a microtesla. x, y, z order.
+struct MotionRaw {
+  std::uint16_t flags = 0;
+  std::array<std::int16_t, 3> acceleration_mg{};
+  std::array<std::int16_t, 3> rotation_dps{};
+  std::array<std::int16_t, 3> magnetic_ut{};
+
+  bool operator==(const MotionRaw& rhs) const noexcept;
+};
+
+enum class FusedMotionFlag : std::uint16_t {
+  FusedHasAttitude = 1U << 0U,
+  FusedHasQuaternion = 1U << 1U,
+  FusedHasRotationRate = 1U << 2U,
+  FusedHasGravity = 1U << 3U,
+  FusedHasUserAcceleration = 1U << 4U,
+};
+
+constexpr std::uint16_t kKnownFusedMotionFlags =
+    static_cast<std::uint16_t>(FusedMotionFlag::FusedHasAttitude) |
+    static_cast<std::uint16_t>(FusedMotionFlag::FusedHasQuaternion) |
+    static_cast<std::uint16_t>(FusedMotionFlag::FusedHasRotationRate) |
+    static_cast<std::uint16_t>(FusedMotionFlag::FusedHasGravity) |
+    static_cast<std::uint16_t>(FusedMotionFlag::FusedHasUserAcceleration);
+
+// Core Motion's fused CMDeviceMotion: attitude as roll/pitch/yaw in tenths of
+// a degree, the matching unit quaternion scaled by 10 000 in w, x, y, z order,
+// rotation rate in tenths of a degree per second, gravity and user
+// acceleration in milli-g.
+struct MotionFused {
+  std::uint16_t flags = 0;
+  std::array<std::int16_t, 3> euler_dps{};
+  std::array<std::int16_t, 4> quaternion{};
+  std::array<std::int16_t, 3> rotation_dps{};
+  std::array<std::int16_t, 3> gravity_mg{};
+  std::array<std::int16_t, 3> user_acceleration_mg{};
+
+  bool operator==(const MotionFused& rhs) const noexcept;
+};
+
+enum class BarometerFlag : std::uint16_t {
+  BaroHasPressure = 1U << 0U,
+  BaroHasRelativeAltitude = 1U << 1U,
+  BaroHasAbsoluteAltitude = 1U << 2U,
+};
+
+constexpr std::uint16_t kKnownBarometerFlags =
+    static_cast<std::uint16_t>(BarometerFlag::BaroHasPressure) |
+    static_cast<std::uint16_t>(BarometerFlag::BaroHasRelativeAltitude) |
+    static_cast<std::uint16_t>(BarometerFlag::BaroHasAbsoluteAltitude);
+
+// CMAltimeter: pressure in pascals, altitudes in decimetres. The relative
+// altitude is measured from the start of the phone's altimeter session; the
+// absolute altitude is only present on devices that report it.
+struct BarometerState {
+  std::uint16_t flags = 0;
+  std::uint32_t pressure_pa = 0;
+  std::int32_t relative_altitude_dm = 0;
+  std::int32_t absolute_altitude_dm = 0;
+
+  bool operator==(const BarometerState& rhs) const noexcept;
+};
+
+enum class PedometerFlag : std::uint16_t {
+  PedHasSteps = 1U << 0U,
+  PedHasDistance = 1U << 1U,
+  PedHasFloors = 1U << 2U,
+  PedHasCadence = 1U << 3U,
+  PedHasPace = 1U << 4U,
+};
+
+constexpr std::uint16_t kKnownPedometerFlags =
+    static_cast<std::uint16_t>(PedometerFlag::PedHasSteps) |
+    static_cast<std::uint16_t>(PedometerFlag::PedHasDistance) |
+    static_cast<std::uint16_t>(PedometerFlag::PedHasFloors) |
+    static_cast<std::uint16_t>(PedometerFlag::PedHasCadence) |
+    static_cast<std::uint16_t>(PedometerFlag::PedHasPace);
+
+// CMPedometer totals for the current session: distance in decimetres,
+// cadence in steps per minute and pace in centiseconds per metre (0 = unknown).
+struct PedometerState {
+  std::uint16_t flags = 0;
+  std::uint32_t steps = 0;
+  std::uint32_t distance_dm = 0;
+  std::uint16_t floors_ascended = 0;
+  std::uint16_t floors_descended = 0;
+  std::uint16_t cadence_spm = 0;
+  std::uint32_t pace_cs_per_m = 0;
+
+  bool operator==(const PedometerState& rhs) const noexcept;
+};
+
+enum class ActivityKind : std::uint8_t {
+  Unknown = 0,
+  Stationary = 1,
+  Walking = 2,
+  Running = 3,
+  Cycling = 4,
+  Automotive = 5,
+};
+
+enum class ActivityFlag : std::uint16_t {
+  ActHasActivity = 1U << 0U,
+  ActFallDetected = 1U << 1U,
+  ActCrashDetected = 1U << 2U,
+  ActFallDetectionAvailable = 1U << 3U,
+  ActCrashDetectionAvailable = 1U << 4U,
+};
+
+constexpr std::uint16_t kKnownActivityFlags =
+    static_cast<std::uint16_t>(ActivityFlag::ActHasActivity) |
+    static_cast<std::uint16_t>(ActivityFlag::ActFallDetected) |
+    static_cast<std::uint16_t>(ActivityFlag::ActCrashDetected) |
+    static_cast<std::uint16_t>(ActivityFlag::ActFallDetectionAvailable) |
+    static_cast<std::uint16_t>(ActivityFlag::ActCrashDetectionAvailable);
+
+// CMMotionActivity classification with its confidence, plus impact events.
+// The phone detects falls and crashes itself from the accelerometer (iOS does
+// not expose the system fall/crash detectors to third-party apps), so the
+// availability bits say whether this phone is running that detector at all.
+struct ActivityState {
+  std::uint16_t flags = 0;
+  ActivityKind activity = ActivityKind::Unknown;
+  std::uint8_t confidence_pct = 0;
+  std::uint32_t event_time_s = 0;
+
+  bool operator==(const ActivityState& rhs) const noexcept;
+};
+
+enum class EnvironmentFlag : std::uint16_t {
+  EnvHasSun = 1U << 0U,
+  EnvHasMoon = 1U << 1U,
+  EnvHasRssi = 1U << 2U,
+  EnvHasLinkQuality = 1U << 3U,
+};
+
+constexpr std::uint16_t kKnownEnvironmentFlags =
+    static_cast<std::uint16_t>(EnvironmentFlag::EnvHasSun) |
+    static_cast<std::uint16_t>(EnvironmentFlag::EnvHasMoon) |
+    static_cast<std::uint16_t>(EnvironmentFlag::EnvHasRssi) |
+    static_cast<std::uint16_t>(EnvironmentFlag::EnvHasLinkQuality);
+
+// Slow-changing context: sunrise/sunset (Unix seconds, computed on the phone
+// for reference_point on day_number = days since 1970-01-01 UTC), moon phase
+// on a 0-255 wheel (0 new, 127 full) with illuminated percentage, and the
+// BLE link as seen from the phone: RSSI in dBm and a 0-100 quality score.
+struct EnvironmentState {
+  std::uint16_t flags = 0;
+  GeoPointE6 reference_point;
+  std::uint32_t day_number = 0;
+  std::uint32_t sunrise_s = 0;
+  std::uint32_t sunset_s = 0;
+  std::uint8_t moon_phase = 0;
+  std::uint8_t moon_illumination_pct = 0;
+  std::int16_t rssi_dbm = 0;
+  std::uint8_t link_quality_pct = 0;
+
+  bool operator==(const EnvironmentState& rhs) const noexcept;
+};
+
 enum class DeviceCommandKind : std::uint8_t {
   PageSelected = 0,
   Tap = 1,
@@ -648,6 +904,13 @@ using Message = std::variant<ConnectionStatus,
                              AltitudeState,
                              LocationFix,
                              RiderTelemetry,
+                             SensorFix,
+                             MotionRaw,
+                             MotionFused,
+                             BarometerState,
+                             PedometerState,
+                             ActivityState,
+                             EnvironmentState,
                              DeviceCommand>;
 
 using MessageResult = Result<Message>;

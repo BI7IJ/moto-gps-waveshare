@@ -35,6 +35,34 @@ class PhoneNavBridge {
   void on_link_state(bool active);
   void on_imu_sample(float heading_rate_dps, std::uint64_t sample_ms);
   void update_demo(std::uint64_t now_ms);
+  // Full-rate phone sensor stream (0x18-0x1E), one slot per message family.
+  enum class SensorFamily : std::size_t {
+    Fix = 0,
+    RawMotion = 1,
+    FusedMotion = 2,
+    Barometer = 3,
+    Pedometer = 4,
+    Activity = 5,
+    Environment = 6,
+    Count = 7,
+  };
+  struct SensorStreamState {
+    moto::ble::SensorFix fix{};
+    moto::ble::MotionRaw raw{};
+    moto::ble::MotionFused fused{};
+    moto::ble::BarometerState barometer{};
+    moto::ble::PedometerState pedometer{};
+    moto::ble::ActivityState activity{};
+    moto::ble::EnvironmentState environment{};
+    // Monotonic time of the latest frame, frame counter, and whether the
+    // family went silent after having reported (logged once per silence).
+    std::uint64_t last_ms[static_cast<std::size_t>(SensorFamily::Count)] = {};
+    std::uint32_t received[static_cast<std::size_t>(SensorFamily::Count)] = {};
+    bool stale[static_cast<std::size_t>(SensorFamily::Count)] = {};
+  };
+  // Requires state_mutex_. Copy of the latest frames for tests/diagnostics.
+  // Thread-safe copy of the latest full-rate sensor frames (0x18-0x1E).
+  SensorStreamState sensor_stream() const;
   moto::ble::AckStatus on_message(
       const moto::ble::ReassembledMessage& message);
 
@@ -72,6 +100,24 @@ class PhoneNavBridge {
   // the phone heading, feeds phone speed and keeps the weather page positioned.
   // Live guidance (NavigationSnapshot with a destination) always wins.
   void consume_telemetry(const moto::ble::RiderTelemetry& input);
+  // Full-rate phone sensor stream (0x18-0x1E). The round screen keeps the
+  // latest frame of every family for the serial log and for future pages;
+  // none of them changes the compass, weather or altitude pages, which stay
+  // driven by RiderTelemetry and AltitudeState.
+  void consume_sensor_fix(const moto::ble::SensorFix& input);
+  void consume_motion_raw(const moto::ble::MotionRaw& input);
+  void consume_motion_fused(const moto::ble::MotionFused& input);
+  void consume_barometer(const moto::ble::BarometerState& input);
+  void consume_pedometer(const moto::ble::PedometerState& input);
+  void consume_activity(const moto::ble::ActivityState& input);
+  void consume_environment(const moto::ble::EnvironmentState& input);
+  void sensor_stream_locked(SensorStreamState& out) const;
+  // Requires state_mutex_. Marks families silent for kTelemetryStaleMs.
+  void expire_sensor_stream_locked(std::uint64_t now_ms);
+  // Requires state_mutex_. Records a frame and returns true when the caller
+  // should log it (first frame, then once per log_interval_ms).
+  bool note_sensor_frame_locked(SensorFamily family, std::uint64_t now_ms,
+                                std::uint64_t log_interval_ms);
   // Requires state_mutex_. True while a NavigationSnapshot carrying a
   // destination arrived recently, i.e. the navigation app owns speed/heading.
   bool guidance_live_locked(std::uint64_t now_ms) const noexcept;
@@ -153,5 +199,8 @@ class PhoneNavBridge {
   float telemetry_speed_mps_ = 0.0F;
   float telemetry_accuracy_m_ = 0.0F;
   bool telemetry_has_fix_ = false;
+  // Latest full-rate sensor frames (0x18-0x1E) and their bookkeeping.
+  SensorStreamState sensor_stream_{};
+  std::uint64_t sensor_log_ms_[static_cast<std::size_t>(SensorFamily::Count)] = {};
   bool nav_frame_has_destination_ = false;
 };

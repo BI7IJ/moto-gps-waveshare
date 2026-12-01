@@ -302,6 +302,42 @@ constexpr std::uint64_t kGuidanceFreshMs = 3'000;
 // One serial line per telemetry frame is too chatty for a ride log; print the
 // first frame and then one line every few seconds.
 constexpr std::uint64_t kTelemetryLogIntervalMs = 10'000;
+// High-rate sensor families (raw and fused motion) log once per second; the
+// 1 Hz families log every frame so a serial capture shows each one.
+constexpr std::uint64_t kMotionLogIntervalMs = 1'000;
+constexpr std::uint64_t kSlowSensorLogIntervalMs = 0;
+constexpr const char* kSensorFamilyNames[] = {
+    "fix", "raw motion", "fused motion", "barometer", "pedometer",
+    "activity", "environment"};
+
+template <typename Flag>
+bool flag_set(std::uint16_t flags, Flag flag) noexcept {
+  return (flags & static_cast<std::uint16_t>(flag)) != 0U;
+}
+
+const char* fix_source_name(moto::ble::FixSource source) noexcept {
+  switch (source) {
+    case moto::ble::FixSource::Gnss: return "gnss";
+    case moto::ble::FixSource::Wifi: return "wifi";
+    case moto::ble::FixSource::Cell: return "cell";
+    case moto::ble::FixSource::Accessory: return "accessory";
+    case moto::ble::FixSource::Simulated: return "simulated";
+    case moto::ble::FixSource::Unknown: break;
+  }
+  return "unknown";
+}
+
+const char* activity_name(moto::ble::ActivityKind kind) noexcept {
+  switch (kind) {
+    case moto::ble::ActivityKind::Stationary: return "stationary";
+    case moto::ble::ActivityKind::Walking: return "walking";
+    case moto::ble::ActivityKind::Running: return "running";
+    case moto::ble::ActivityKind::Cycling: return "cycling";
+    case moto::ble::ActivityKind::Automotive: return "automotive";
+    case moto::ble::ActivityKind::Unknown: break;
+  }
+  return "unknown";
+}
 }  // namespace
 
 PhoneNavBridge::PhoneNavBridge(moto::nav::NavPresenter& presenter)
@@ -390,6 +426,10 @@ void PhoneNavBridge::on_link_state(bool active) {
       heading_fusion_.reset();
       last_motion_present_ms_ = 0;
       last_telemetry_ms_ = 0;
+      sensor_stream_ = {};
+      for (auto& log_ms : sensor_log_ms_) {
+        log_ms = 0;
+      }
       last_telemetry_log_ms_ = 0;
       telemetry_speed_mps_ = 0.0F;
       telemetry_accuracy_m_ = 0.0F;
@@ -547,6 +587,7 @@ void PhoneNavBridge::update_demo(std::uint64_t now_ms) {
       ESP_LOGI(kTag, "telemetry stale: no sensor frame for %lu ms",
                static_cast<unsigned long>(kTelemetryStaleMs));
     }
+    expire_sensor_stream_locked(now_ms);
     // The demo is opt-in only. A connected phone that has not started
     // navigating used to be replaced by a simulated ride after 8 s, and the
     // screen had no toggle to leave it. Keep the compass page honest: without
@@ -664,6 +705,20 @@ moto::ble::AckStatus PhoneNavBridge::on_message(
           consume_location(value);
         } else if constexpr (std::is_same_v<T, moto::ble::RiderTelemetry>) {
           consume_telemetry(value);
+        } else if constexpr (std::is_same_v<T, moto::ble::SensorFix>) {
+          consume_sensor_fix(value);
+        } else if constexpr (std::is_same_v<T, moto::ble::MotionRaw>) {
+          consume_motion_raw(value);
+        } else if constexpr (std::is_same_v<T, moto::ble::MotionFused>) {
+          consume_motion_fused(value);
+        } else if constexpr (std::is_same_v<T, moto::ble::BarometerState>) {
+          consume_barometer(value);
+        } else if constexpr (std::is_same_v<T, moto::ble::PedometerState>) {
+          consume_pedometer(value);
+        } else if constexpr (std::is_same_v<T, moto::ble::ActivityState>) {
+          consume_activity(value);
+        } else if constexpr (std::is_same_v<T, moto::ble::EnvironmentState>) {
+          consume_environment(value);
         } else if constexpr (std::is_same_v<T, moto::ble::Ack>) {
           ESP_LOGD(kTag, "phone ack sequence=%u command=%u status=%u",
                    value.acknowledged_sequence, value.command_id,
@@ -674,6 +729,269 @@ moto::ble::AckStatus PhoneNavBridge::on_message(
         return moto::ble::AckStatus::Ok;
       },
       decoded.value);
+}
+
+PhoneNavBridge::SensorStreamState PhoneNavBridge::sensor_stream() const {
+  const std::lock_guard<std::mutex> lock(state_mutex_);
+  SensorStreamState out;
+  sensor_stream_locked(out);
+  return out;
+}
+
+void PhoneNavBridge::sensor_stream_locked(SensorStreamState& out) const {
+  out = sensor_stream_;
+}
+
+bool PhoneNavBridge::note_sensor_frame_locked(SensorFamily family,
+                                               std::uint64_t now_ms,
+                                               std::uint64_t log_interval_ms) {
+  const auto index = static_cast<std::size_t>(family);
+  sensor_stream_.last_ms[index] = now_ms;
+  sensor_stream_.received[index] += 1U;
+  sensor_stream_.stale[index] = false;
+  const std::uint64_t last_log_ms = sensor_log_ms_[index];
+  if (last_log_ms != 0 && now_ms >= last_log_ms &&
+      now_ms - last_log_ms < log_interval_ms) {
+    return false;
+  }
+  sensor_log_ms_[index] = now_ms;
+  return true;
+}
+
+void PhoneNavBridge::expire_sensor_stream_locked(std::uint64_t now_ms) {
+  for (std::size_t index = 0;
+       index < static_cast<std::size_t>(SensorFamily::Count); ++index) {
+    const std::uint64_t last_ms = sensor_stream_.last_ms[index];
+    if (last_ms == 0 || sensor_stream_.stale[index] ||
+        now_ms < last_ms || now_ms - last_ms < kTelemetryStaleMs) {
+      continue;
+    }
+    sensor_stream_.stale[index] = true;
+    sensor_log_ms_[index] = 0;
+    ESP_LOGI(kTag, "sensor %s stale: %lu frames, then silent for %lu ms",
+             kSensorFamilyNames[index],
+             static_cast<unsigned long>(sensor_stream_.received[index]),
+             static_cast<unsigned long>(kTelemetryStaleMs));
+  }
+}
+
+void PhoneNavBridge::consume_sensor_fix(const moto::ble::SensorFix& input) {
+  using moto::ble::FixFlag;
+  const std::uint64_t now_ms = monotonic_ms();
+  bool should_log = false;
+  {
+    const std::lock_guard<std::mutex> lock(state_mutex_);
+    sensor_stream_.fix = input;
+    should_log = note_sensor_frame_locked(SensorFamily::Fix, now_ms,
+                                          kSlowSensorLogIntervalMs);
+  }
+  if (!should_log) {
+    return;
+  }
+  char detail[160];
+  std::snprintf(detail, sizeof(detail), "%s%s%s%s%s%s",
+      flag_set(input.flags, FixFlag::FixHasAltitude)
+          ? " alt" : "",
+      flag_set(input.flags, FixFlag::FixHasFloor)
+          ? " floor" : "",
+      flag_set(input.flags, FixFlag::FixHasTrueHeading)
+          ? " true" : "",
+      flag_set(input.flags, FixFlag::FixHasMagneticHeading)
+          ? " mag" : "",
+      flag_set(input.flags, FixFlag::FixHasMagneticField)
+          ? " field" : "",
+      flag_set(input.flags, FixFlag::FixHasTimestamp) ? " time" : "");
+  ESP_LOGI(kTag,
+           "sensor fix: %.5f,%.5f flags=0x%04x[%s] alt=%.1fm vacc=%.1fm "
+           "speed=%.2fm/s(+%.2f) course=%.2f(+%.1f) floor=%d src=%s t=%lu "
+           "true=%.1f mag=%.1f(%udeg) B=[%.1f %.1f %.1f]uT",
+           static_cast<double>(input.point.latitude_e6) / 1'000'000.0,
+           static_cast<double>(input.point.longitude_e6) / 1'000'000.0,
+           static_cast<unsigned>(input.flags), detail,
+           static_cast<double>(input.altitude_dm) / 10.0,
+           static_cast<double>(input.vertical_accuracy_dm) / 10.0,
+           static_cast<double>(input.speed_cms) / 100.0,
+           static_cast<double>(input.speed_accuracy_cms) / 100.0,
+           static_cast<double>(input.course_cdeg) / 100.0,
+           static_cast<double>(input.course_accuracy_cdeg) / 10.0,
+           static_cast<int>(input.floor), fix_source_name(input.source),
+           static_cast<unsigned long>(input.timestamp_s),
+           static_cast<double>(input.true_heading_cdeg) / 100.0,
+           static_cast<double>(input.magnetic_heading_cdeg) / 100.0,
+           static_cast<unsigned>(input.heading_accuracy_deg),
+           static_cast<double>(input.magnetic_field_x) / 10.0,
+           static_cast<double>(input.magnetic_field_y) / 10.0,
+           static_cast<double>(input.magnetic_field_z) / 10.0);
+}
+
+void PhoneNavBridge::consume_motion_raw(const moto::ble::MotionRaw& input) {
+  const std::uint64_t now_ms = monotonic_ms();
+  bool should_log = false;
+  {
+    const std::lock_guard<std::mutex> lock(state_mutex_);
+    sensor_stream_.raw = input;
+    should_log = note_sensor_frame_locked(SensorFamily::RawMotion, now_ms,
+                                          kMotionLogIntervalMs);
+  }
+  if (!should_log) {
+    return;
+  }
+  ESP_LOGI(kTag, "motion raw: flags=0x%04x acc=[%d %d %d]mg "
+           "gyro=[%.1f %.1f %.1f]dps mag=[%.1f %.1f %.1f]uT",
+           static_cast<unsigned>(input.flags),
+           static_cast<int>(input.acceleration_mg[0]),
+           static_cast<int>(input.acceleration_mg[1]),
+           static_cast<int>(input.acceleration_mg[2]),
+           static_cast<double>(input.rotation_dps[0]) / 10.0,
+           static_cast<double>(input.rotation_dps[1]) / 10.0,
+           static_cast<double>(input.rotation_dps[2]) / 10.0,
+           static_cast<double>(input.magnetic_ut[0]) / 10.0,
+           static_cast<double>(input.magnetic_ut[1]) / 10.0,
+           static_cast<double>(input.magnetic_ut[2]) / 10.0);
+}
+
+void PhoneNavBridge::consume_motion_fused(
+    const moto::ble::MotionFused& input) {
+  const std::uint64_t now_ms = monotonic_ms();
+  bool should_log = false;
+  {
+    const std::lock_guard<std::mutex> lock(state_mutex_);
+    sensor_stream_.fused = input;
+    should_log = note_sensor_frame_locked(SensorFamily::FusedMotion, now_ms,
+                                          kMotionLogIntervalMs);
+  }
+  if (!should_log) {
+    return;
+  }
+  ESP_LOGI(kTag, "motion fused: flags=0x%04x rpy=[%.1f %.1f %.1f] "
+           "q=[%.4f %.4f %.4f %.4f] rate=[%.1f %.1f %.1f]dps "
+           "g=[%d %d %d]mg ua=[%d %d %d]mg",
+           static_cast<unsigned>(input.flags),
+           static_cast<double>(input.euler_dps[0]) / 10.0,
+           static_cast<double>(input.euler_dps[1]) / 10.0,
+           static_cast<double>(input.euler_dps[2]) / 10.0,
+           static_cast<double>(input.quaternion[0]) / 10'000.0,
+           static_cast<double>(input.quaternion[1]) / 10'000.0,
+           static_cast<double>(input.quaternion[2]) / 10'000.0,
+           static_cast<double>(input.quaternion[3]) / 10'000.0,
+           static_cast<double>(input.rotation_dps[0]) / 10.0,
+           static_cast<double>(input.rotation_dps[1]) / 10.0,
+           static_cast<double>(input.rotation_dps[2]) / 10.0,
+           static_cast<int>(input.gravity_mg[0]),
+           static_cast<int>(input.gravity_mg[1]),
+           static_cast<int>(input.gravity_mg[2]),
+           static_cast<int>(input.user_acceleration_mg[0]),
+           static_cast<int>(input.user_acceleration_mg[1]),
+           static_cast<int>(input.user_acceleration_mg[2]));
+}
+
+void PhoneNavBridge::consume_barometer(
+    const moto::ble::BarometerState& input) {
+  using moto::ble::BarometerFlag;
+  const std::uint64_t now_ms = monotonic_ms();
+  bool should_log = false;
+  {
+    const std::lock_guard<std::mutex> lock(state_mutex_);
+    sensor_stream_.barometer = input;
+    should_log = note_sensor_frame_locked(SensorFamily::Barometer, now_ms,
+                                          kSlowSensorLogIntervalMs);
+  }
+  if (!should_log) {
+    return;
+  }
+  ESP_LOGI(kTag, "barometer: flags=0x%04x pressure=%luPa rel=%.1fm abs=%.1fm",
+           static_cast<unsigned>(input.flags),
+           static_cast<unsigned long>(input.pressure_pa),
+           flag_set(input.flags, BarometerFlag::BaroHasRelativeAltitude)
+               ? static_cast<double>(input.relative_altitude_dm) / 10.0 : 0.0,
+           flag_set(input.flags, BarometerFlag::BaroHasAbsoluteAltitude)
+               ? static_cast<double>(input.absolute_altitude_dm) / 10.0 : 0.0);
+}
+
+void PhoneNavBridge::consume_pedometer(
+    const moto::ble::PedometerState& input) {
+  using moto::ble::PedometerFlag;
+  const std::uint64_t now_ms = monotonic_ms();
+  bool should_log = false;
+  {
+    const std::lock_guard<std::mutex> lock(state_mutex_);
+    sensor_stream_.pedometer = input;
+    should_log = note_sensor_frame_locked(SensorFamily::Pedometer, now_ms,
+                                          kSlowSensorLogIntervalMs);
+  }
+  if (!should_log) {
+    return;
+  }
+  // pace is centiseconds per metre; report seconds per kilometre.
+  const double pace_s_per_km =
+      flag_set(input.flags, PedometerFlag::PedHasPace) && input.pace_cs_per_m != 0
+          ? static_cast<double>(input.pace_cs_per_m) * 10.0
+          : 0.0;
+  ESP_LOGI(kTag, "pedometer: flags=0x%04x steps=%lu dist=%.1fm floors=+%u/-%u "
+           "cadence=%uspm pace=%.0fs/km",
+           static_cast<unsigned>(input.flags),
+           static_cast<unsigned long>(input.steps),
+           static_cast<double>(input.distance_dm) / 10.0,
+           static_cast<unsigned>(input.floors_ascended),
+           static_cast<unsigned>(input.floors_descended),
+           static_cast<unsigned>(input.cadence_spm), pace_s_per_km);
+}
+
+void PhoneNavBridge::consume_activity(const moto::ble::ActivityState& input) {
+  using moto::ble::ActivityFlag;
+  const std::uint64_t now_ms = monotonic_ms();
+  bool should_log = false;
+  {
+    const std::lock_guard<std::mutex> lock(state_mutex_);
+    sensor_stream_.activity = input;
+    should_log = note_sensor_frame_locked(SensorFamily::Activity, now_ms,
+                                          kSlowSensorLogIntervalMs);
+  }
+  if (!should_log) {
+    return;
+  }
+  ESP_LOGI(kTag, "activity: flags=0x%04x %s(%u%%) fall=%s crash=%s "
+           "detector=%s/%s event=%lu",
+           static_cast<unsigned>(input.flags), activity_name(input.activity),
+           static_cast<unsigned>(input.confidence_pct),
+           flag_set(input.flags, ActivityFlag::ActFallDetected) ? "YES" : "no",
+           flag_set(input.flags, ActivityFlag::ActCrashDetected) ? "YES" : "no",
+           flag_set(input.flags, ActivityFlag::ActFallDetectionAvailable) ? "on" : "off",
+           flag_set(input.flags, ActivityFlag::ActCrashDetectionAvailable) ? "on" : "off",
+           static_cast<unsigned long>(input.event_time_s));
+  if (flag_set(input.flags, ActivityFlag::ActFallDetected) ||
+      flag_set(input.flags, ActivityFlag::ActCrashDetected)) {
+    ESP_LOGW(kTag, "IMPACT EVENT on the phone: fall=%s crash=%s at %lu",
+             flag_set(input.flags, ActivityFlag::ActFallDetected) ? "YES" : "no",
+             flag_set(input.flags, ActivityFlag::ActCrashDetected) ? "YES" : "no",
+             static_cast<unsigned long>(input.event_time_s));
+  }
+}
+
+void PhoneNavBridge::consume_environment(
+    const moto::ble::EnvironmentState& input) {
+  using moto::ble::EnvironmentFlag;
+  const std::uint64_t now_ms = monotonic_ms();
+  bool should_log = false;
+  {
+    const std::lock_guard<std::mutex> lock(state_mutex_);
+    sensor_stream_.environment = input;
+    should_log = note_sensor_frame_locked(SensorFamily::Environment, now_ms,
+                                          kSlowSensorLogIntervalMs);
+  }
+  if (!should_log) {
+    return;
+  }
+  ESP_LOGI(kTag, "environment: flags=0x%04x day=%lu sunrise=%lu sunset=%lu "
+           "moon=%u(%u%%) rssi=%ddBm quality=%u%%",
+           static_cast<unsigned>(input.flags),
+           static_cast<unsigned long>(input.day_number),
+           static_cast<unsigned long>(input.sunrise_s),
+           static_cast<unsigned long>(input.sunset_s),
+           static_cast<unsigned>(input.moon_phase),
+           static_cast<unsigned>(input.moon_illumination_pct),
+           static_cast<int>(input.rssi_dbm),
+           static_cast<unsigned>(input.link_quality_pct));
 }
 
 void PhoneNavBridge::consume_altitude(

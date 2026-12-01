@@ -18,7 +18,7 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
     assert info['CFBundleDisplayName'] == '外设数据流', info.get('CFBundleDisplayName')
     assert {'location', 'bluetooth-central'} <= set(info['UIBackgroundModes'])
     assert not any(p.endswith(('embedded.mobileprovision', '.p12', '.p8', '.pem')) or '/_CodeSignature/' in p for p in names), 'Signing credentials/profile must not be distributed'
-    for name in ['NSBluetoothAlwaysUsageDescription', 'NSLocationAlwaysAndWhenInUseUsageDescription', 'NSLocationWhenInUseUsageDescription']:
+    for name in ['NSBluetoothAlwaysUsageDescription', 'NSLocationAlwaysAndWhenInUseUsageDescription', 'NSLocationWhenInUseUsageDescription', 'NSMotionUsageDescription']:
         assert info.get(name), name
     for resource in ['PrivacyInfo.xcprivacy', 'NOTICE', 'LICENSE.md', 'THIRD_PARTY_NOTICES.md']:
         assert root + resource in names, f'Missing {resource}'

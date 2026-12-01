@@ -35,6 +35,13 @@ HEARTBEAT = 0x02
 ACK = 0x03
 ALTITUDE_STATE = 0x15
 RIDER_TELEMETRY = 0x17
+SENSOR_FIX = 0x18
+MOTION_RAW = 0x19
+MOTION_FUSED = 0x1A
+BAROMETER = 0x1B
+PEDOMETER = 0x1C
+ACTIVITY = 0x1D
+ENVIRONMENT = 0x1E
 
 CAPABILITY_ALTITUDE = 1 << 8
 
@@ -99,6 +106,46 @@ def telemetry(lat_e6: int, lon_e6: int, accuracy_dm: int, speed_dkph: int,
 
 def altitude(altitude_m: int, ascent_m: int, descent_m: int) -> bytes:
     return struct.pack("<BHHH", 0x01, altitude_m & 0xFFFF, ascent_m, descent_m)
+
+
+def sensor_fix(lat_e6: int, lon_e6: int, tick: int) -> bytes:
+    # All nine flag bits set; body follows SensorFix field order.
+    return struct.pack("<BiiHiHhHHHhBIHHBhhh", 1, lat_e6, lon_e6, 0x01FF,
+                       412, 65, 1234, 30, 9_050, 1_200, -2, 1,
+                       1_765_100_000 + tick, 35_990, 4_321, 12,
+                       234, -1_020, 380)
+
+
+def motion_raw(tick: int) -> bytes:
+    return struct.pack("<H9h", 0x07, 12, -9, 1_004, -35 + tick % 10, 710, 0,
+                       234, -1_020, 380)
+
+
+def motion_fused(tick: int) -> bytes:
+    return struct.pack("<H16h", 0x1F, -15, 230, (3_595 + tick) % 3_600,
+                       7_071, 0, 1_250, -7_071, -35, 710, 0,
+                       0, 0, 1_000, 12, -9, 4)
+
+
+def barometer(tick: int) -> bytes:
+    return struct.pack("<HIii", 0x07, 101_325 + tick, 128 + tick * 2, 41_200)
+
+
+def pedometer(tick: int) -> bytes:
+    return struct.pack("<HIIHHHI", 0x1F, 1_024 + tick, 78_500 + tick * 8,
+                       3, 1, 92, 85)
+
+
+def activity(tick: int) -> bytes:
+    # Automotive at 77 %, fall detector on; a fall event on the last tick.
+    flags = 0x01 | 0x08 | (0x02 if tick % 7 == 6 else 0)
+    return struct.pack("<HBBI", flags, 5, 77, 1_765_100_000 if tick % 7 == 6 else 0)
+
+
+def environment(tick: int) -> bytes:
+    return struct.pack("<HiiIIIBBhB", 0x0F, 31_230_416,
+                       121_473_700, 20_807, 1_765_096_600, 1_765_100_500,
+                       96, 68, -58 - tick % 5, 84)
 
 
 def decode_device_frame(data: bytes) -> str:
@@ -209,6 +256,18 @@ async def run(address: str | None, seconds: float) -> int:
                 await probe.send(ALTITUDE_STATE,
                                  altitude(52 + tick // 4, tick * 3, 0))
                 print(f"  -> {phase} telemetry #{tick}", flush=True)
+            # Full-rate families: 1 Hz slow frames, raw/fused motion at 5 Hz.
+            lat = 36_651_000 + int(elapsed * 60)
+            await probe.send(SENSOR_FIX, sensor_fix(lat, 11_700_000, tick),
+                             request_ack=(tick == 0))
+            await probe.send(BAROMETER, barometer(tick))
+            await probe.send(PEDOMETER, pedometer(tick))
+            await probe.send(ACTIVITY, activity(tick))
+            if tick % 2 == 0:
+                await probe.send(ENVIRONMENT, environment(tick))
+            for sub in range(5):
+                await probe.send(MOTION_RAW, motion_raw(sub))
+                await probe.send(MOTION_FUSED, motion_fused(sub))
             elapsed = time.monotonic() - probe.started
             tick += 1
             await asyncio.sleep(1.0)

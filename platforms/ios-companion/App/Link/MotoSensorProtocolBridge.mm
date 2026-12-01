@@ -121,6 +121,184 @@ moto::ble::RiderTelemetry TelemetryFromInput(MotoSensorTelemetryInput *input) {
   }
   return telemetry;
 }
+template <typename T>
+std::uint16_t ClampU16(T value) {
+  return static_cast<std::uint16_t>(std::clamp<T>(value, 0, 65'535));
+}
+
+moto::ble::SensorFix SensorFixFromInput(MotoSensorFixInput *input) {
+  using moto::ble::FixFlag;
+  moto::ble::SensorFix value;
+  value.coordinate_system = moto::ble::CoordinateSystem::Wgs84;
+  value.point.latitude_e6 = input.latitudeE6;
+  value.point.longitude_e6 = input.longitudeE6;
+  std::uint16_t flags = 0;
+  auto set = [&flags](FixFlag flag, BOOL on) {
+    if (on) flags |= static_cast<std::uint16_t>(flag);
+  };
+  set(FixFlag::FixHasAltitude, input.hasAltitude);
+  value.altitude_dm = input.altitudeDm;
+  set(FixFlag::FixHasVerticalAccuracy, input.hasVerticalAccuracy);
+  value.vertical_accuracy_dm = input.verticalAccuracyDm;
+  // A negative speed means "unknown" on the wire; speed never goes negative.
+  value.speed_cms = input.hasSpeed ? input.speedCms : -1;
+  set(FixFlag::FixHasSpeedAccuracy, input.hasSpeedAccuracy);
+  value.speed_accuracy_cms = input.speedAccuracyCms;
+  value.course_cdeg = input.courseCdeg;
+  set(FixFlag::FixHasCourseAccuracy, input.hasCourseAccuracy);
+  value.course_accuracy_cdeg = ClampU16(static_cast<std::int32_t>(
+      std::lround(static_cast<double>(input.courseAccuracyDdeg) * 10.0)));
+  set(FixFlag::FixHasFloor, input.hasFloor);
+  value.floor = input.floor;
+  value.source = static_cast<moto::ble::FixSource>(input.source);
+  set(FixFlag::FixHasTimestamp, input.hasTimestamp);
+  value.timestamp_s = input.timestampS;
+  value.true_heading_cdeg = input.hasTrueHeading ? input.trueHeadingCdeg : 0;
+  value.magnetic_heading_cdeg =
+      input.hasMagneticHeading ? input.magneticHeadingCdeg : 0;
+  set(FixFlag::FixHasTrueHeading, input.hasTrueHeading);
+  set(FixFlag::FixHasMagneticHeading, input.hasMagneticHeading);
+  value.heading_accuracy_deg = static_cast<std::uint8_t>(
+      std::clamp<int>(input.headingAccuracyDeg, 0, 255));
+  value.magnetic_field_x = input.magneticFieldX;
+  value.magnetic_field_y = input.magneticFieldY;
+  value.magnetic_field_z = input.magneticFieldZ;
+  set(FixFlag::FixHasMagneticField, input.hasMagneticField);
+  // A course is known exactly when its accuracy is; the phone leaves an
+  // unknown course at 0 with FixHasCourseAccuracy cleared.
+  value.flags = flags;
+  return value;
+}
+
+moto::ble::MotionRaw MotionRawFromInput(MotoSensorMotionRawInput *input) {
+  using moto::ble::RawMotionFlag;
+  moto::ble::MotionRaw value;
+  value.acceleration_mg = {input.accelerationX, input.accelerationY,
+                           input.accelerationZ};
+  value.rotation_dps = {input.rotationX, input.rotationY, input.rotationZ};
+  value.magnetic_ut = {input.magneticX, input.magneticY, input.magneticZ};
+  if (input.hasAcceleration) {
+    value.flags |= static_cast<std::uint16_t>(RawMotionFlag::RawHasAcceleration);
+  }
+  if (input.hasRotation) {
+    value.flags |= static_cast<std::uint16_t>(RawMotionFlag::RawHasRotation);
+  }
+  if (input.hasMagnetometer) {
+    value.flags |= static_cast<std::uint16_t>(RawMotionFlag::RawHasMagnetometer);
+  }
+  return value;
+}
+
+moto::ble::MotionFused MotionFusedFromInput(MotoSensorMotionFusedInput *input) {
+  using moto::ble::FusedMotionFlag;
+  moto::ble::MotionFused value;
+  value.euler_dps = {input.rollDdeg, input.pitchDdeg, input.yawDdeg};
+  value.quaternion = {input.quaternionW, input.quaternionX, input.quaternionY,
+                      input.quaternionZ};
+  value.rotation_dps = {input.rotationX, input.rotationY, input.rotationZ};
+  value.gravity_mg = {input.gravityX, input.gravityY, input.gravityZ};
+  value.user_acceleration_mg = {input.userAccelerationX, input.userAccelerationY,
+                                input.userAccelerationZ};
+  if (input.hasAttitude) {
+    value.flags |= static_cast<std::uint16_t>(FusedMotionFlag::FusedHasAttitude);
+  }
+  if (input.hasQuaternion) {
+    value.flags |= static_cast<std::uint16_t>(FusedMotionFlag::FusedHasQuaternion);
+  }
+  if (input.hasRotationRate) {
+    value.flags |= static_cast<std::uint16_t>(FusedMotionFlag::FusedHasRotationRate);
+  }
+  if (input.hasGravity) {
+    value.flags |= static_cast<std::uint16_t>(FusedMotionFlag::FusedHasGravity);
+  }
+  if (input.hasUserAcceleration) {
+    value.flags |= static_cast<std::uint16_t>(FusedMotionFlag::FusedHasUserAcceleration);
+  }
+  return value;
+}
+
+moto::ble::BarometerState BarometerFromInput(MotoSensorBarometerInput *input) {
+  using moto::ble::BarometerFlag;
+  moto::ble::BarometerState value;
+  value.pressure_pa = input.pressurePa;
+  value.relative_altitude_dm = input.relativeAltitudeDm;
+  value.absolute_altitude_dm = input.absoluteAltitudeDm;
+  if (input.hasPressure) {
+    value.flags |= static_cast<std::uint16_t>(BarometerFlag::BaroHasPressure);
+  }
+  if (input.hasRelativeAltitude) {
+    value.flags |= static_cast<std::uint16_t>(BarometerFlag::BaroHasRelativeAltitude);
+  }
+  if (input.hasAbsoluteAltitude) {
+    value.flags |= static_cast<std::uint16_t>(BarometerFlag::BaroHasAbsoluteAltitude);
+  }
+  return value;
+}
+
+moto::ble::PedometerState PedometerFromInput(MotoSensorPedometerInput *input) {
+  using moto::ble::PedometerFlag;
+  moto::ble::PedometerState value;
+  value.steps = input.steps;
+  value.distance_dm = input.distanceDm;
+  value.floors_ascended = input.floorsAscended;
+  value.floors_descended = input.floorsDescended;
+  value.cadence_spm = input.cadenceSpm;
+  value.pace_cs_per_m = input.paceCsPerM;
+  if (input.hasSteps) value.flags |= static_cast<std::uint16_t>(PedometerFlag::PedHasSteps);
+  if (input.hasDistance) value.flags |= static_cast<std::uint16_t>(PedometerFlag::PedHasDistance);
+  if (input.hasFloors) value.flags |= static_cast<std::uint16_t>(PedometerFlag::PedHasFloors);
+  if (input.hasCadence) value.flags |= static_cast<std::uint16_t>(PedometerFlag::PedHasCadence);
+  if (input.hasPace) value.flags |= static_cast<std::uint16_t>(PedometerFlag::PedHasPace);
+  return value;
+}
+
+moto::ble::ActivityState ActivityFromInput(MotoSensorActivityInput *input) {
+  using moto::ble::ActivityFlag;
+  moto::ble::ActivityState value;
+  value.activity = static_cast<moto::ble::ActivityKind>(input.activity);
+  value.confidence_pct = static_cast<std::uint8_t>(
+      std::clamp<int>(input.confidencePct, 0, 100));
+  value.event_time_s = input.eventTimeS;
+  if (input.hasActivity) {
+    value.flags |= static_cast<std::uint16_t>(ActivityFlag::ActHasActivity);
+  }
+  if (input.fallDetected) {
+    value.flags |= static_cast<std::uint16_t>(ActivityFlag::ActFallDetected);
+  }
+  if (input.crashDetected) {
+    value.flags |= static_cast<std::uint16_t>(ActivityFlag::ActCrashDetected);
+  }
+  if (input.fallDetectionAvailable) {
+    value.flags |= static_cast<std::uint16_t>(ActivityFlag::ActFallDetectionAvailable);
+  }
+  if (input.crashDetectionAvailable) {
+    value.flags |= static_cast<std::uint16_t>(ActivityFlag::ActCrashDetectionAvailable);
+  }
+  return value;
+}
+
+moto::ble::EnvironmentState EnvironmentFromInput(MotoSensorEnvironmentInput *input) {
+  using moto::ble::EnvironmentFlag;
+  moto::ble::EnvironmentState value;
+  value.reference_point.latitude_e6 = input.referenceLatitudeE6;
+  value.reference_point.longitude_e6 = input.referenceLongitudeE6;
+  value.day_number = input.dayNumber;
+  value.sunrise_s = input.sunriseS;
+  value.sunset_s = input.sunsetS;
+  value.moon_phase = input.moonPhase;
+  value.moon_illumination_pct = static_cast<std::uint8_t>(
+      std::clamp<int>(input.moonIlluminationPct, 0, 100));
+  value.rssi_dbm = input.rssiDbm;
+  value.link_quality_pct = static_cast<std::uint8_t>(
+      std::clamp<int>(input.linkQualityPct, 0, 100));
+  if (input.hasSun) value.flags |= static_cast<std::uint16_t>(EnvironmentFlag::EnvHasSun);
+  if (input.hasMoon) value.flags |= static_cast<std::uint16_t>(EnvironmentFlag::EnvHasMoon);
+  if (input.hasRssi) value.flags |= static_cast<std::uint16_t>(EnvironmentFlag::EnvHasRssi);
+  if (input.hasLinkQuality) {
+    value.flags |= static_cast<std::uint16_t>(EnvironmentFlag::EnvHasLinkQuality);
+  }
+  return value;
+}
 
 }  // namespace
 
@@ -283,6 +461,62 @@ moto::ble::RiderTelemetry TelemetryFromInput(MotoSensorTelemetryInput *input) {
   auto *storage = static_cast<CodecStorage *>(_storage);
   return EncodeMessage(storage,
                        moto::ble::Message{TelemetryFromInput(input)},
+                       0, error);
+}
+
+- (NSArray<NSData *> *)encodeSensorFix:(MotoSensorFixInput *)input
+                                 error:(NSError **)error {
+  auto *storage = static_cast<CodecStorage *>(_storage);
+  return EncodeMessage(storage,
+                       moto::ble::Message{SensorFixFromInput(input)},
+                       0, error);
+}
+
+- (NSArray<NSData *> *)encodeMotionRaw:(MotoSensorMotionRawInput *)input
+                                 error:(NSError **)error {
+  auto *storage = static_cast<CodecStorage *>(_storage);
+  return EncodeMessage(storage,
+                       moto::ble::Message{MotionRawFromInput(input)},
+                       0, error);
+}
+
+- (NSArray<NSData *> *)encodeMotionFused:(MotoSensorMotionFusedInput *)input
+                                   error:(NSError **)error {
+  auto *storage = static_cast<CodecStorage *>(_storage);
+  return EncodeMessage(storage,
+                       moto::ble::Message{MotionFusedFromInput(input)},
+                       0, error);
+}
+
+- (NSArray<NSData *> *)encodeBarometer:(MotoSensorBarometerInput *)input
+                                 error:(NSError **)error {
+  auto *storage = static_cast<CodecStorage *>(_storage);
+  return EncodeMessage(storage,
+                       moto::ble::Message{BarometerFromInput(input)},
+                       0, error);
+}
+
+- (NSArray<NSData *> *)encodePedometer:(MotoSensorPedometerInput *)input
+                                 error:(NSError **)error {
+  auto *storage = static_cast<CodecStorage *>(_storage);
+  return EncodeMessage(storage,
+                       moto::ble::Message{PedometerFromInput(input)},
+                       0, error);
+}
+
+- (NSArray<NSData *> *)encodeActivity:(MotoSensorActivityInput *)input
+                                error:(NSError **)error {
+  auto *storage = static_cast<CodecStorage *>(_storage);
+  return EncodeMessage(storage,
+                       moto::ble::Message{ActivityFromInput(input)},
+                       0, error);
+}
+
+- (NSArray<NSData *> *)encodeEnvironment:(MotoSensorEnvironmentInput *)input
+                                   error:(NSError **)error {
+  auto *storage = static_cast<CodecStorage *>(_storage);
+  return EncodeMessage(storage,
+                       moto::ble::Message{EnvironmentFromInput(input)},
                        0, error);
 }
 

@@ -351,6 +351,137 @@ void test_crc_and_sequence_primitives() {
         route_token("web-beijing-fixture"));
 }
 
+SensorFix sensor_fix_fixture() {
+  SensorFix value;
+  value.point = {31'230'416, 121'473'700};
+  value.flags = static_cast<std::uint16_t>(FixFlag::FixHasAltitude) |
+                 static_cast<std::uint16_t>(FixFlag::FixHasVerticalAccuracy) |
+                 static_cast<std::uint16_t>(FixFlag::FixHasSpeedAccuracy) |
+                 static_cast<std::uint16_t>(FixFlag::FixHasCourseAccuracy) |
+                 static_cast<std::uint16_t>(FixFlag::FixHasFloor) |
+                 static_cast<std::uint16_t>(FixFlag::FixHasTimestamp) |
+                 static_cast<std::uint16_t>(FixFlag::FixHasTrueHeading) |
+                 static_cast<std::uint16_t>(FixFlag::FixHasMagneticHeading) |
+                 static_cast<std::uint16_t>(FixFlag::FixHasMagneticField);
+  value.altitude_dm = 412;
+  value.vertical_accuracy_dm = 65;
+  value.speed_cms = 1234;
+  value.speed_accuracy_cms = 30;
+  value.course_cdeg = 9'050;
+  value.course_accuracy_cdeg = 1'200;
+  value.floor = -2;
+  value.source = FixSource::Gnss;
+  value.timestamp_s = 1'765'100'000U;
+  value.true_heading_cdeg = 35'990;
+  value.magnetic_heading_cdeg = 4'321;
+  value.heading_accuracy_deg = 12;
+  value.magnetic_field_x = 234;
+  value.magnetic_field_y = -1'020;
+  value.magnetic_field_z = 380;
+  return value;
+}
+
+MotionRaw motion_raw_fixture() {
+  MotionRaw value;
+  value.flags = kKnownRawMotionFlags;
+  value.acceleration_mg = {12, -9, 1'004};
+  value.rotation_dps = {-35, 710, 0};
+  value.magnetic_ut = {234, -1'020, 380};
+  return value;
+}
+
+MotionFused motion_fused_fixture() {
+  MotionFused value;
+  value.flags = kKnownFusedMotionFlags;
+  value.euler_dps = {-15, 230, 3'595};
+  value.quaternion = {7'071, 0, 1'250, -7'071};
+  value.rotation_dps = {-35, 710, 0};
+  value.gravity_mg = {0, 0, 1'000};
+  value.user_acceleration_mg = {12, -9, 4};
+  return value;
+}
+
+BarometerState barometer_fixture() {
+  BarometerState value;
+  value.flags = kKnownBarometerFlags;
+  value.pressure_pa = 101'325U;
+  value.relative_altitude_dm = 128;
+  value.absolute_altitude_dm = 41'200;
+  return value;
+}
+
+PedometerState pedometer_fixture() {
+  PedometerState value;
+  value.flags = kKnownPedometerFlags;
+  value.steps = 1'024U;
+  value.distance_dm = 78'500U;
+  value.floors_ascended = 3;
+  value.floors_descended = 1;
+  value.cadence_spm = 92;
+  value.pace_cs_per_m = 85U;
+  return value;
+}
+
+ActivityState activity_fixture() {
+  ActivityState value;
+  value.flags = static_cast<std::uint16_t>(ActivityFlag::ActHasActivity) |
+                 static_cast<std::uint16_t>(ActivityFlag::ActFallDetectionAvailable);
+  value.activity = ActivityKind::Cycling;
+  value.confidence_pct = 77;
+  value.event_time_s = 0;
+  return value;
+}
+
+EnvironmentState environment_fixture() {
+  EnvironmentState value;
+  value.flags = kKnownEnvironmentFlags;
+  value.reference_point = {31'230'416, 121'473'700};
+  value.day_number = 20'807U;
+  value.sunrise_s = 1'765'096'600U;
+  value.sunset_s = 1'765'100'500U;
+  value.moon_phase = 96;
+  value.moon_illumination_pct = 68;
+  value.rssi_dbm = -58;
+  value.link_quality_pct = 84;
+  return value;
+}
+
+void test_full_sensor_frame_layouts() {
+  // Revision byte + body. Keep these in step with the protocol header.
+  CHECK(encode_or_fail(Message{sensor_fix_fixture()}).size() == 1 + 43);
+  CHECK(encode_or_fail(Message{motion_raw_fixture()}).size() == 1 + 20);
+  CHECK(encode_or_fail(Message{motion_fused_fixture()}).size() == 1 + 34);
+  CHECK(encode_or_fail(Message{barometer_fixture()}).size() == 1 + 14);
+  CHECK(encode_or_fail(Message{pedometer_fixture()}).size() == 1 + 20);
+  CHECK(encode_or_fail(Message{activity_fixture()}).size() == 1 + 8);
+  CHECK(encode_or_fail(Message{environment_fixture()}).size() == 1 + 27);
+  CHECK(message_type(Message{environment_fixture()}) ==
+        MessageType::EnvironmentState);
+
+  // Unknown flag bits and out-of-range values are rejected on encode.
+  SensorFix fix = sensor_fix_fixture();
+  fix.true_heading_cdeg = 36'000;
+  CHECK(!encode_message(Message{fix}).ok());
+  fix = sensor_fix_fixture();
+  fix.flags |= 1U << 15U;
+  CHECK(!encode_message(Message{fix}).ok());
+  MotionFused fused = motion_fused_fixture();
+  fused.quaternion[0] = 10'001;
+  CHECK(!encode_message(Message{fused}).ok());
+  fused = motion_fused_fixture();
+  fused.flags |= 1U << 15U;
+  CHECK(!encode_message(Message{fused}).ok());
+  ActivityState activity = activity_fixture();
+  activity.confidence_pct = 101;
+  CHECK(!encode_message(Message{activity}).ok());
+  activity = activity_fixture();
+  activity.activity = static_cast<ActivityKind>(9);
+  CHECK(!encode_message(Message{activity}).ok());
+  EnvironmentState environment = environment_fixture();
+  environment.link_quality_pct = 101;
+  CHECK(!encode_message(Message{environment}).ok());
+}
+
 void test_all_message_round_trips() {
   const std::vector<Message> messages = {
       Message{connection_fixture()},
@@ -364,6 +495,13 @@ void test_all_message_round_trips() {
       Message{location_fix_fixture()},
       Message{rider_telemetry_fixture()},
       Message{rider_telemetry_parked_fixture()},
+      Message{sensor_fix_fixture()},
+      Message{motion_raw_fixture()},
+      Message{motion_fused_fixture()},
+      Message{barometer_fixture()},
+      Message{pedometer_fixture()},
+      Message{activity_fixture()},
+      Message{environment_fixture()},
       Message{command_fixture()},
   };
   for (const Message& message : messages) {
@@ -664,6 +802,7 @@ int main(int argc, char** argv) {
   test_crc_and_sequence_primitives();
   test_all_message_round_trips();
   test_rider_telemetry_payload_layout();
+  test_full_sensor_frame_layouts();
   test_golden_vectors();
   test_fragmentation_and_reassembly();
   test_full_map_scene_budget_and_reassembly();

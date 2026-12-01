@@ -38,6 +38,10 @@ class Writer {
     u16(static_cast<std::uint16_t>((value >> 16U) & 0xFFFFU));
   }
 
+  void s16(std::int16_t value) {
+    u16(static_cast<std::uint16_t>(value));
+  }
+
   void s32(std::int32_t value) {
     u32(static_cast<std::uint32_t>(value));
   }
@@ -109,6 +113,7 @@ class Reader {
     return low | (high << 16U);
   }
 
+  std::int16_t s16() { return static_cast<std::int16_t>(u16()); }
   std::int32_t s32() { return static_cast<std::int32_t>(u32()); }
 
   std::int32_t signed_varint() {
@@ -521,6 +526,102 @@ Error validate(const RiderTelemetry& value) {
   return Error::None;
 }
 
+bool valid_fix_source(FixSource value) noexcept {
+  switch (value) {
+    case FixSource::Unknown:
+    case FixSource::Gnss:
+    case FixSource::Wifi:
+    case FixSource::Cell:
+    case FixSource::Accessory:
+    case FixSource::Simulated:
+      return true;
+  }
+  return false;
+}
+
+bool valid_activity_kind(ActivityKind value) noexcept {
+  switch (value) {
+    case ActivityKind::Unknown:
+    case ActivityKind::Stationary:
+    case ActivityKind::Walking:
+    case ActivityKind::Running:
+    case ActivityKind::Cycling:
+    case ActivityKind::Automotive:
+      return true;
+  }
+  return false;
+}
+
+bool valid_heading_range(std::uint16_t cdeg) noexcept {
+  return cdeg < kFixMaxHeadingCdeg;
+}
+
+Error validate(const SensorFix& value) {
+  if (!valid_coordinate_system(value.coordinate_system)) {
+    return Error::InvalidEnum;
+  }
+  if ((value.flags & ~kKnownFixFlags) != 0 || !valid_fix_source(value.source)) {
+    return Error::InvalidEnum;
+  }
+  if (!valid_geo_point(value.point)) {
+    return Error::OutOfRange;
+  }
+  if (!valid_heading_range(value.true_heading_cdeg) ||
+      !valid_heading_range(value.magnetic_heading_cdeg) ||
+      !valid_heading_range(value.course_cdeg)) {
+    return Error::OutOfRange;
+  }
+  // Accuracy fields are informational and saturate rather than fail.
+  return Error::None;
+}
+
+Error validate(const MotionRaw& value) {
+  return (value.flags & ~kKnownRawMotionFlags) != 0 ? Error::InvalidEnum
+                                                    : Error::None;
+}
+
+Error validate(const MotionFused& value) {
+  if ((value.flags & ~kKnownFusedMotionFlags) != 0) {
+    return Error::InvalidEnum;
+  }
+  for (const std::int16_t component : value.quaternion) {
+    // |q| <= 1, so no component scaled by 10 000 may leave that range.
+    if (component < -10'000 || component > 10'000) {
+      return Error::OutOfRange;
+    }
+  }
+  return Error::None;
+}
+
+Error validate(const BarometerState& value) {
+  return (value.flags & ~kKnownBarometerFlags) != 0 ? Error::InvalidEnum
+                                                    : Error::None;
+}
+
+Error validate(const PedometerState& value) {
+  return (value.flags & ~kKnownPedometerFlags) != 0 ? Error::InvalidEnum
+                                                    : Error::None;
+}
+
+Error validate(const ActivityState& value) {
+  if ((value.flags & ~kKnownActivityFlags) != 0 ||
+      !valid_activity_kind(value.activity)) {
+    return Error::InvalidEnum;
+  }
+  return value.confidence_pct <= 100 ? Error::None : Error::OutOfRange;
+}
+
+Error validate(const EnvironmentState& value) {
+  if ((value.flags & ~kKnownEnvironmentFlags) != 0) {
+    return Error::InvalidEnum;
+  }
+  if (value.moon_illumination_pct > 100 || value.link_quality_pct > 100) {
+    return Error::OutOfRange;
+  }
+  // A point outside the valid range would make the sun times meaningless.
+  return valid_geo_point(value.reference_point) ? Error::None : Error::OutOfRange;
+}
+
 Error validate(const DeviceCommand& value) {
   if (!valid_command_kind(value.kind) || !valid_display_page(value.page)) {
     return Error::InvalidEnum;
@@ -674,6 +775,67 @@ BytesResult encode_payload(const T& value) {
     writer.u8(value.flags);
     writer.u8(static_cast<std::uint8_t>(value.heading_source));
     writer.u8(value.heading_accuracy_deg);
+  } else if constexpr (std::is_same_v<T, SensorFix>) {
+    writer.u8(static_cast<std::uint8_t>(value.coordinate_system));
+    writer.s32(value.point.latitude_e6);
+    writer.s32(value.point.longitude_e6);
+    writer.u16(value.flags);
+    writer.s32(value.altitude_dm);
+    writer.u16(value.vertical_accuracy_dm);
+    writer.s16(value.speed_cms);
+    writer.u16(value.speed_accuracy_cms);
+    writer.u16(value.course_cdeg);
+    writer.u16(value.course_accuracy_cdeg);
+    writer.s16(value.floor);
+    writer.u8(static_cast<std::uint8_t>(value.source));
+    writer.u32(value.timestamp_s);
+    writer.u16(value.true_heading_cdeg);
+    writer.u16(value.magnetic_heading_cdeg);
+    writer.u8(value.heading_accuracy_deg);
+    writer.s16(value.magnetic_field_x);
+    writer.s16(value.magnetic_field_y);
+    writer.s16(value.magnetic_field_z);
+  } else if constexpr (std::is_same_v<T, MotionRaw>) {
+    writer.u16(value.flags);
+    for (const std::int16_t v : value.acceleration_mg) writer.s16(v);
+    for (const std::int16_t v : value.rotation_dps) writer.s16(v);
+    for (const std::int16_t v : value.magnetic_ut) writer.s16(v);
+  } else if constexpr (std::is_same_v<T, MotionFused>) {
+    writer.u16(value.flags);
+    for (const std::int16_t v : value.euler_dps) writer.s16(v);
+    for (const std::int16_t v : value.quaternion) writer.s16(v);
+    for (const std::int16_t v : value.rotation_dps) writer.s16(v);
+    for (const std::int16_t v : value.gravity_mg) writer.s16(v);
+    for (const std::int16_t v : value.user_acceleration_mg) writer.s16(v);
+  } else if constexpr (std::is_same_v<T, BarometerState>) {
+    writer.u16(value.flags);
+    writer.u32(value.pressure_pa);
+    writer.s32(value.relative_altitude_dm);
+    writer.s32(value.absolute_altitude_dm);
+  } else if constexpr (std::is_same_v<T, PedometerState>) {
+    writer.u16(value.flags);
+    writer.u32(value.steps);
+    writer.u32(value.distance_dm);
+    writer.u16(value.floors_ascended);
+    writer.u16(value.floors_descended);
+    writer.u16(value.cadence_spm);
+    writer.u32(value.pace_cs_per_m);
+  } else if constexpr (std::is_same_v<T, ActivityState>) {
+    writer.u16(value.flags);
+    writer.u8(static_cast<std::uint8_t>(value.activity));
+    writer.u8(value.confidence_pct);
+    writer.u32(value.event_time_s);
+  } else if constexpr (std::is_same_v<T, EnvironmentState>) {
+    writer.u16(value.flags);
+    writer.s32(value.reference_point.latitude_e6);
+    writer.s32(value.reference_point.longitude_e6);
+    writer.u32(value.day_number);
+    writer.u32(value.sunrise_s);
+    writer.u32(value.sunset_s);
+    writer.u8(value.moon_phase);
+    writer.u8(value.moon_illumination_pct);
+    writer.s16(value.rssi_dbm);
+    writer.u8(value.link_quality_pct);
   } else if constexpr (std::is_same_v<T, DeviceCommand>) {
     writer.u8(static_cast<std::uint8_t>(value.kind));
     writer.u16(value.command_id);
@@ -1533,6 +1695,67 @@ bool RiderTelemetry::operator==(const RiderTelemetry& rhs) const noexcept {
                   rhs.heading_source, rhs.heading_accuracy_deg);
 }
 
+bool SensorFix::operator==(const SensorFix& rhs) const noexcept {
+  return std::tie(coordinate_system, point, flags, altitude_dm,
+                  vertical_accuracy_dm, speed_cms, speed_accuracy_cms,
+                  course_cdeg, course_accuracy_cdeg, floor, source,
+                  timestamp_s, true_heading_cdeg, magnetic_heading_cdeg,
+                  heading_accuracy_deg, magnetic_field_x, magnetic_field_y,
+                  magnetic_field_z) ==
+         std::tie(rhs.coordinate_system, rhs.point, rhs.flags,
+                  rhs.altitude_dm, rhs.vertical_accuracy_dm, rhs.speed_cms,
+                  rhs.speed_accuracy_cms, rhs.course_cdeg,
+                  rhs.course_accuracy_cdeg, rhs.floor, rhs.source,
+                  rhs.timestamp_s, rhs.true_heading_cdeg,
+                  rhs.magnetic_heading_cdeg, rhs.heading_accuracy_deg,
+                  rhs.magnetic_field_x, rhs.magnetic_field_y,
+                  rhs.magnetic_field_z);
+}
+
+bool MotionRaw::operator==(const MotionRaw& rhs) const noexcept {
+  return flags == rhs.flags && acceleration_mg == rhs.acceleration_mg &&
+         rotation_dps == rhs.rotation_dps && magnetic_ut == rhs.magnetic_ut;
+}
+
+bool MotionFused::operator==(const MotionFused& rhs) const noexcept {
+  return flags == rhs.flags && euler_dps == rhs.euler_dps &&
+         quaternion == rhs.quaternion && rotation_dps == rhs.rotation_dps &&
+         gravity_mg == rhs.gravity_mg &&
+         user_acceleration_mg == rhs.user_acceleration_mg;
+}
+
+bool BarometerState::operator==(const BarometerState& rhs) const noexcept {
+  return std::tie(flags, pressure_pa, relative_altitude_dm,
+                  absolute_altitude_dm) ==
+         std::tie(rhs.flags, rhs.pressure_pa, rhs.relative_altitude_dm,
+                  rhs.absolute_altitude_dm);
+}
+
+bool PedometerState::operator==(const PedometerState& rhs) const noexcept {
+  return std::tie(flags, steps, distance_dm, floors_ascended,
+                  floors_descended, cadence_spm, pace_cs_per_m) ==
+         std::tie(rhs.flags, rhs.steps, rhs.distance_dm,
+                  rhs.floors_ascended, rhs.floors_descended,
+                  rhs.cadence_spm, rhs.pace_cs_per_m);
+}
+
+bool ActivityState::operator==(const ActivityState& rhs) const noexcept {
+  return std::tie(flags, activity, confidence_pct, event_time_s) ==
+         std::tie(rhs.flags, rhs.activity, rhs.confidence_pct,
+                  rhs.event_time_s);
+}
+
+bool EnvironmentState::operator==(
+    const EnvironmentState& rhs) const noexcept {
+  return std::tie(flags, reference_point, day_number, sunrise_s, sunset_s,
+                  moon_phase, moon_illumination_pct, rssi_dbm,
+                  link_quality_pct) ==
+         std::tie(rhs.flags, rhs.reference_point, rhs.day_number,
+                  rhs.sunrise_s, rhs.sunset_s, rhs.moon_phase,
+                  rhs.moon_illumination_pct, rhs.rssi_dbm,
+                  rhs.link_quality_pct);
+}
+
 bool DeviceCommand::operator==(const DeviceCommand& rhs) const noexcept {
   return std::tie(kind, command_id, page, x, y, event_time_ms) ==
          std::tie(rhs.kind, rhs.command_id, rhs.page, rhs.x, rhs.y,
@@ -1583,6 +1806,121 @@ MessageResult decode_rider_telemetry(ByteView payload) {
   return decoded_result(std::move(value), reader);
 }
 
+MessageResult decode_sensor_fix(ByteView payload) {
+  Reader reader(payload);
+  SensorFix value;
+  if (begin_payload(reader)) {
+    value.coordinate_system = static_cast<CoordinateSystem>(reader.u8());
+    value.point = {reader.s32(), reader.s32()};
+    value.flags = reader.u16();
+    value.altitude_dm = reader.s32();
+    value.vertical_accuracy_dm = reader.u16();
+    value.speed_cms = reader.s16();
+    value.speed_accuracy_cms = reader.u16();
+    value.course_cdeg = reader.u16();
+    value.course_accuracy_cdeg = reader.u16();
+    value.floor = reader.s16();
+    value.source = static_cast<FixSource>(reader.u8());
+    value.timestamp_s = reader.u32();
+    value.true_heading_cdeg = reader.u16();
+    value.magnetic_heading_cdeg = reader.u16();
+    value.heading_accuracy_deg = reader.u8();
+    value.magnetic_field_x = reader.s16();
+    value.magnetic_field_y = reader.s16();
+    value.magnetic_field_z = reader.s16();
+    reader.require_end();
+  }
+  return decoded_result(std::move(value), reader);
+}
+
+MessageResult decode_motion_raw(ByteView payload) {
+  Reader reader(payload);
+  MotionRaw value;
+  if (begin_payload(reader)) {
+    value.flags = reader.u16();
+    for (auto& v : value.acceleration_mg) v = reader.s16();
+    for (auto& v : value.rotation_dps) v = reader.s16();
+    for (auto& v : value.magnetic_ut) v = reader.s16();
+    reader.require_end();
+  }
+  return decoded_result(std::move(value), reader);
+}
+
+MessageResult decode_motion_fused(ByteView payload) {
+  Reader reader(payload);
+  MotionFused value;
+  if (begin_payload(reader)) {
+    value.flags = reader.u16();
+    for (auto& v : value.euler_dps) v = reader.s16();
+    for (auto& v : value.quaternion) v = reader.s16();
+    for (auto& v : value.rotation_dps) v = reader.s16();
+    for (auto& v : value.gravity_mg) v = reader.s16();
+    for (auto& v : value.user_acceleration_mg) v = reader.s16();
+    reader.require_end();
+  }
+  return decoded_result(std::move(value), reader);
+}
+
+MessageResult decode_barometer_state(ByteView payload) {
+  Reader reader(payload);
+  BarometerState value;
+  if (begin_payload(reader)) {
+    value.flags = reader.u16();
+    value.pressure_pa = reader.u32();
+    value.relative_altitude_dm = reader.s32();
+    value.absolute_altitude_dm = reader.s32();
+    reader.require_end();
+  }
+  return decoded_result(std::move(value), reader);
+}
+
+MessageResult decode_pedometer_state(ByteView payload) {
+  Reader reader(payload);
+  PedometerState value;
+  if (begin_payload(reader)) {
+    value.flags = reader.u16();
+    value.steps = reader.u32();
+    value.distance_dm = reader.u32();
+    value.floors_ascended = reader.u16();
+    value.floors_descended = reader.u16();
+    value.cadence_spm = reader.u16();
+    value.pace_cs_per_m = reader.u32();
+    reader.require_end();
+  }
+  return decoded_result(std::move(value), reader);
+}
+
+MessageResult decode_activity_state(ByteView payload) {
+  Reader reader(payload);
+  ActivityState value;
+  if (begin_payload(reader)) {
+    value.flags = reader.u16();
+    value.activity = static_cast<ActivityKind>(reader.u8());
+    value.confidence_pct = reader.u8();
+    value.event_time_s = reader.u32();
+    reader.require_end();
+  }
+  return decoded_result(std::move(value), reader);
+}
+
+MessageResult decode_environment_state(ByteView payload) {
+  Reader reader(payload);
+  EnvironmentState value;
+  if (begin_payload(reader)) {
+    value.flags = reader.u16();
+    value.reference_point = {reader.s32(), reader.s32()};
+    value.day_number = reader.u32();
+    value.sunrise_s = reader.u32();
+    value.sunset_s = reader.u32();
+    value.moon_phase = reader.u8();
+    value.moon_illumination_pct = reader.u8();
+    value.rssi_dbm = reader.s16();
+    value.link_quality_pct = reader.u8();
+    reader.require_end();
+  }
+  return decoded_result(std::move(value), reader);
+}
+
 MessageType message_type(const Message& message) noexcept {
   return std::visit(
       [](const auto& value) {
@@ -1609,6 +1947,20 @@ MessageType message_type(const Message& message) noexcept {
           return MessageType::LocationFix;
         } else if constexpr (std::is_same_v<T, RiderTelemetry>) {
           return MessageType::RiderTelemetry;
+        } else if constexpr (std::is_same_v<T, SensorFix>) {
+          return MessageType::SensorFix;
+        } else if constexpr (std::is_same_v<T, MotionRaw>) {
+          return MessageType::MotionRaw;
+        } else if constexpr (std::is_same_v<T, MotionFused>) {
+          return MessageType::MotionFused;
+        } else if constexpr (std::is_same_v<T, BarometerState>) {
+          return MessageType::BarometerState;
+        } else if constexpr (std::is_same_v<T, PedometerState>) {
+          return MessageType::PedometerState;
+        } else if constexpr (std::is_same_v<T, ActivityState>) {
+          return MessageType::ActivityState;
+        } else if constexpr (std::is_same_v<T, EnvironmentState>) {
+          return MessageType::EnvironmentState;
         } else {
           return MessageType::DeviceCommand;
         }
@@ -1638,6 +1990,14 @@ MessageResult decode_message(MessageType type, ByteView payload) {
     case MessageType::AltitudeState: return decode_altitude_state(payload);
     case MessageType::LocationFix: return decode_location_fix(payload);
     case MessageType::RiderTelemetry: return decode_rider_telemetry(payload);
+    case MessageType::SensorFix: return decode_sensor_fix(payload);
+    case MessageType::MotionRaw: return decode_motion_raw(payload);
+    case MessageType::MotionFused: return decode_motion_fused(payload);
+    case MessageType::BarometerState: return decode_barometer_state(payload);
+    case MessageType::PedometerState: return decode_pedometer_state(payload);
+    case MessageType::ActivityState: return decode_activity_state(payload);
+    case MessageType::EnvironmentState:
+      return decode_environment_state(payload);
     case MessageType::DeviceCommand:
       return decode_device_command(payload);
   }

@@ -20,6 +20,8 @@ final class PeripheralLink: NSObject {
     /// swipe) as a DeviceCommand. Page numbers follow the shared protocol:
     /// 0 navigation, 1 speed/weather, 2 compass, 3 music.
     var onDevicePageChange: ((UInt8) -> Void)?
+    /// RSSI of the round display in dBm, reported after each `refreshRssi()`.
+    var onRssi: ((Int) -> Void)?
 
     private(set) var connection = PeripheralConnection.idle {
         didSet { if connection != oldValue { onConnectionChange?(connection) } }
@@ -121,6 +123,49 @@ final class PeripheralLink: NSObject {
         guard protocolReady, let codec else { return }
         do {
             _ = try send(codec.encodeAltitudeState(input))
+        } catch {
+            recoverFromTransportError(error.localizedDescription)
+        }
+    }
+
+    func sendSensorFix(_ input: MotoSensorFixInput) {
+        sendFrames(codec?.encodeSensorFix(input))
+    }
+
+    func sendMotionRaw(_ input: MotoSensorMotionRawInput) {
+        sendFrames(codec?.encodeMotionRaw(input))
+    }
+
+    func sendMotionFused(_ input: MotoSensorMotionFusedInput) {
+        sendFrames(codec?.encodeMotionFused(input))
+    }
+
+    func sendBarometer(_ input: MotoSensorBarometerInput) {
+        sendFrames(codec?.encodeBarometer(input))
+    }
+
+    func sendPedometer(_ input: MotoSensorPedometerInput) {
+        sendFrames(codec?.encodePedometer(input))
+    }
+
+    func sendActivity(_ input: MotoSensorActivityInput) {
+        sendFrames(codec?.encodeActivity(input))
+    }
+
+    func sendEnvironment(_ input: MotoSensorEnvironmentInput) {
+        sendFrames(codec?.encodeEnvironment(input))
+    }
+
+    /// Asks Core Bluetooth for a fresh RSSI of the connected round display.
+    func refreshRssi() {
+        guard protocolReady, let peripheral else { return }
+        peripheral.readRSSI()
+    }
+
+    private func sendFrames(_ frames: [NSData]?) {
+        guard protocolReady, let frames else { return }
+        do {
+            _ = try send(frames)
         } catch {
             recoverFromTransportError(error.localizedDescription)
         }
@@ -879,6 +924,12 @@ extension PeripheralLink: @preconcurrency CBPeripheralDelegate {
         } catch {
             recoverFromTransportError(error.localizedDescription)
         }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard peripheral === self.peripheral else { return }
+        guard error == nil else { return }
+        onRssi?(RSSI.intValue)
     }
 
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {

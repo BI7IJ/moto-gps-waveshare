@@ -39,6 +39,63 @@ enum HeadingSourceKind: String {
     }
 }
 
+/// How the phone obtained its fix. Core Location does not tell third-party
+/// apps whether a fix came from GNSS, Wi-Fi or cell, so the hub infers it from
+/// the reported horizontal accuracy and reports the two facts iOS does expose
+/// (simulated by software, produced by an accessory) exactly.
+enum FixSourceKind: String, CaseIterable {
+    case unknown
+    case gnss
+    case wifi
+    case cell
+    case accessory
+    case simulated
+
+    /// Wire value of FixSource in the shared protocol.
+    var wireValue: UInt8 {
+        switch self {
+        case .unknown: return 0
+        case .gnss: return 1
+        case .wifi: return 2
+        case .cell: return 3
+        case .accessory: return 4
+        case .simulated: return 5
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .unknown: return "未知"
+        case .gnss: return "GNSS"
+        case .wifi: return "Wi-Fi"
+        case .cell: return "基站"
+        case .accessory: return "外接配件"
+        case .simulated: return "模拟"
+        }
+    }
+}
+
+/// Location detail for the SensorFix frame: every Core Location and
+/// CLHeading value that RiderTelemetry leaves out.
+struct FixDetail: Equatable {
+    var latitude: Double
+    var longitude: Double
+    var altitudeM: Double?
+    var verticalAccuracyM: Double?
+    var speedMps: Double?
+    var speedAccuracyMps: Double?
+    var courseDeg: Double?
+    var courseAccuracyDeg: Double?
+    var floor: Int?
+    var source: FixSourceKind
+    var timestamp: Date
+    var trueHeadingDeg: Double?
+    var magneticHeadingDeg: Double?
+    var headingAccuracyDeg: Double?
+    /// Raw magnetometer from CLHeading in microtesla.
+    var magneticField: Vec3?
+}
+
 /// Everything one idle sensor frame carries, in the units the UI shows.
 struct SensorSample: Equatable {
     var latitude: Double
@@ -72,6 +129,8 @@ final class LocationSensorHub: NSObject {
     static let allowedIntervals: [Double] = [1.0, 2.0]
 
     var onSample: ((SensorSample) -> Void)?
+    /// Emitted together with every sample: the SensorFix payload.
+    var onFixDetail: ((FixDetail) -> Void)?
     /// Emitted at most once per second by the altitude tracker (median of five
     /// fixes, 3 m deadband on climb/descent).
     var onAltitude: ((AltitudeReading) -> Void)?
@@ -228,6 +287,54 @@ final class LocationSensorHub: NSObject {
             timestamp: Date()
         )
         onSample?(sample)
+
+        var detail = FixDetail(
+            latitude: sample.latitude, longitude: sample.longitude,
+            altitudeM: nil, verticalAccuracyM: nil, speedMps: nil,
+            speedAccuracyMps: nil, courseDeg: nil, courseAccuracyDeg: nil,
+            floor: nil, source: .unknown, timestamp: Date(),
+            trueHeadingDeg: nil, magneticHeadingDeg: nil, headingAccuracyDeg: nil,
+            magneticField: nil)
+        if let location {
+            if location.verticalAccuracy >= 0 {
+                detail.altitudeM = location.altitude
+                detail.verticalAccuracyM = location.verticalAccuracy
+            }
+            if let speed = speedMps {
+                detail.speedMps = speed
+                if location.speedAccuracy >= 0 { detail.speedAccuracyMps = location.speedAccuracy }
+            }
+            if location.course >= 0 {
+                detail.courseDeg = location.course
+                if location.courseAccuracy >= 0 { detail.courseAccuracyDeg = location.courseAccuracy }
+            }
+            if let level = location.floor?.level { detail.floor = level }
+            detail.timestamp = location.timestamp
+            let info = location.sourceInformation
+            if info.isSimulatedBySoftware {
+                detail.source = .simulated
+            } else if info.isProducedByAccessory {
+                detail.source = .accessory
+            } else if hasFix {
+                // Accuracy is the only public hint: GNSS fixes are a few
+                // metres, Wi-Fi tens to a hundred, cell hundreds or worse.
+                if horizontalAccuracy <= 25 {
+                    detail.source = .gnss
+                } else if horizontalAccuracy <= 200 {
+                    detail.source = .wifi
+                } else {
+                    detail.source = .cell
+                }
+            }
+        }
+        if let heading {
+            if heading.trueHeading >= 0 { detail.trueHeadingDeg = heading.trueHeading }
+            if heading.magneticHeading >= 0 { detail.magneticHeadingDeg = heading.magneticHeading }
+            if heading.headingAccuracy >= 0 { detail.headingAccuracyDeg = heading.headingAccuracy }
+            // CLHeading.x/y/z are the geomagnetic flux density in microtesla.
+            detail.magneticField = Vec3(x: heading.x, y: heading.y, z: heading.z)
+        }
+        onFixDetail?(detail)
     }
 }
 

@@ -40,6 +40,7 @@ targets:
         NSLocationWhenInUseUsageDescription: 「外设数据流」需要定位来把位置、速度、航向和海拔发送给圆屏。
         NSLocationAlwaysAndWhenInUseUsageDescription: 锁屏或切换应用时，「外设数据流」需要继续读取位置与航向并发送给圆屏。
         NSBluetoothAlwaysUsageDescription: 「外设数据流」使用蓝牙连接车把上的 ESP32 圆屏设备。
+        NSMotionUsageDescription: 「外设数据流」读取加速度、陀螺仪、气压计、计步和活动识别，发送给圆屏。
         UIBackgroundModes:
           - location
           - bluetooth-central
@@ -51,8 +52,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.example.peripheraldataflow
         PRODUCT_NAME: PeripheralDataFlow
-        MARKETING_VERSION: 0.1.0
-        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: 0.2.0
+        CURRENT_PROJECT_VERSION: 2
         SWIFT_VERSION: 5.0
         SWIFT_STRICT_CONCURRENCY: targeted
         SWIFT_OBJC_BRIDGING_HEADER: App/PeripheralDataFlow-Bridging-Header.h
