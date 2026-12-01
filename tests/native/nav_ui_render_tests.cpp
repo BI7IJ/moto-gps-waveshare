@@ -173,17 +173,17 @@ void test_frames_are_deterministic() {
 
   // Perturb the UI with an unrelated page, then come back: the restored
   // navigation frame must be identical to the original (no residue).
-  moto_nav_ui_set_page(MOTO_UI_PAGE_SPEED);
+  moto_nav_ui_set_page(MOTO_UI_PAGE_WEATHER);
   const Frame speed_page = capture();
   moto_nav_ui_set_page(MOTO_UI_PAGE_NAVIGATION);
   const Frame restored = capture();
   CHECK(restored.hash == first.hash);
 
-  // The speed page must actually render different pixels.
+  // The weather page must actually render different pixels.
   CHECK(speed_page.hash != first.hash);
 
   // Determinism holds across repeated renders of the same page as well.
-  moto_nav_ui_set_page(MOTO_UI_PAGE_SPEED);
+  moto_nav_ui_set_page(MOTO_UI_PAGE_WEATHER);
   const Frame speed_again = capture();
   CHECK(speed_again.hash == speed_page.hash);
 }

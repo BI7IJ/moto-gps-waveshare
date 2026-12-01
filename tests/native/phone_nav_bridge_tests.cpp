@@ -90,7 +90,7 @@ void test_sender_is_called_without_bridge_state_lock() {
   bridge.install_ui_callbacks();
   bridge.on_link_state(true);
 
-  moto::test::emit_page_change(MOTO_UI_PAGE_SPEED);
+  moto::test::emit_page_change(MOTO_UI_PAGE_WEATHER);
   CHECK(sender.calls == 1);
   CHECK(sender.last_page == moto::ble::DisplayPage::Speed);
 }
@@ -134,7 +134,7 @@ void test_navigation_and_touch_updates_are_serialized() {
     }
     for (int index = 0; index < kIterations; ++index) {
       moto::test::emit_page_change(
-          index % 2 == 0 ? MOTO_UI_PAGE_SPEED : MOTO_UI_PAGE_COMPASS);
+          index % 2 == 0 ? MOTO_UI_PAGE_WEATHER : MOTO_UI_PAGE_COMPASS);
     }
   });
 

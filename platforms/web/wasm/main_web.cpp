@@ -97,10 +97,15 @@ void present_snapshot(const NavSnapshot& snapshot, void* context) {
 
 DisplayPage display_page_from_ui(moto_ui_page_t page) {
   switch(page) {
-    case MOTO_UI_PAGE_SPEED: return DisplayPage::Speed;
+    // Weather reuses the Speed slot: DisplayPage is on the wire and has no
+    // Weather value, and the shipped phone build only knows Speed.
+    case MOTO_UI_PAGE_WEATHER: return DisplayPage::Speed;
     case MOTO_UI_PAGE_COMPASS: return DisplayPage::Compass;
     case MOTO_UI_PAGE_MUSIC: return DisplayPage::Music;
     case MOTO_UI_PAGE_NAVIGATION:
+    // The on-device connection page has no wire equivalent: the browser build
+    // has no radio, so it reports as Navigation like the other non-pages.
+    case MOTO_UI_PAGE_CONNECT:
     case MOTO_UI_PAGE_COUNT:
       return DisplayPage::Navigation;
   }
@@ -680,7 +685,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE void moto_web_set_heading_offset(int degrees) {
 
 extern "C" EMSCRIPTEN_KEEPALIVE int moto_web_get_page(void) {
   switch(app.snapshot().display_page) {
-    case DisplayPage::Speed: return MOTO_UI_PAGE_SPEED;
+    case DisplayPage::Speed: return MOTO_UI_PAGE_WEATHER;
     case DisplayPage::Compass: return MOTO_UI_PAGE_COMPASS;
     case DisplayPage::Music: return MOTO_UI_PAGE_MUSIC;
     case DisplayPage::Navigation: return MOTO_UI_PAGE_NAVIGATION;

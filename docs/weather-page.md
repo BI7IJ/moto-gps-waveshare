@@ -50,6 +50,7 @@
 - **天气**：open-meteo `https://api.open-meteo.com/v1/forecast` —— 免费、无需 key
   - `current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m`
   - `daily=temperature_2m_max,temperature_2m_min&timezone=Asia/Shanghai&forecast_days=1`
+  - `wind_speed_unit=ms` —— 必须显式指定，否则 API 默认返回 km/h，而界面按 m/s 标注
 - 高德实况接口已不再使用：它只有风力等级，没有 m/s 风速，也没有今日最高最低温
 - WMO 天气代码在 `wmo_condition()` 里映射成中文短语，映射表必须与 `scripts/generate_fonts.sh` 的天气词汇一致（否则会渲染成空框）
 
@@ -94,6 +95,6 @@
 
 ## 6. 实测
 
-- 天气：`岳阳 晴 16 C, humidity 66%, wind 6`（open-meteo 实时）
+- 天气：`岳阳 晴 23 C, humidity 59%, wind 3 m/s, force 2`（open-meteo 实时风速，2026-12-01 12:15 串口日志）
 - 内部堆 26 KiB，静止 0 fps、操作时 25 fps
-- 刷机：`esptool write_flash 0x10000 moto_gps_esp32.bin`，3,210,xxx B
+- 刷机：`esptool write_flash 0x10000 moto_gps_esp32.bin`，3,210,192 B，`Hash of data verified`

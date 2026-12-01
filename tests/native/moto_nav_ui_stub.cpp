@@ -44,6 +44,15 @@ extern "C" void moto_nav_ui_set_page_change_callback(
     void*) {}
 extern "C" void moto_nav_ui_set_music_state(const moto_music_state_t*) {}
 extern "C" void moto_nav_ui_set_music_page_enabled(uint8_t) {}
+extern "C" void moto_nav_ui_set_weather_state(const moto_weather_state_t*) {}
+extern "C" void moto_nav_ui_set_connect_callback(moto_connect_callback_t,
+                                                 void*) {}
+extern "C" void moto_nav_ui_set_wifi_link(moto_ui_link_state_t, const char*,
+                                          const char*) {}
+extern "C" void moto_nav_ui_set_ble_link(moto_ui_link_state_t, const char*,
+                                         const char*) {}
+extern "C" void moto_nav_ui_set_wifi_list(const moto_ui_wifi_list_t*) {}
+extern "C" void moto_nav_ui_set_ble_list(const moto_ui_ble_list_t*) {}
 extern "C" void moto_nav_ui_set_music_command_callback(
     moto_music_command_callback_t,
     void*) {}

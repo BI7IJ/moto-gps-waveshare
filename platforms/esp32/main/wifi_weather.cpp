@@ -441,7 +441,8 @@ bool fetch_weather() {
                 "&current=temperature_2m,relative_humidity_2m,weather_code,"
                 "wind_speed_10m"
                 "&daily=temperature_2m_max,temperature_2m_min"
-                "&timezone=Asia%%2FShanghai&forecast_days=1",
+                "&timezone=Asia%%2FShanghai&forecast_days=1"
+                "&wind_speed_unit=ms",
                 g_latitude, g_longitude);
   if (!http_get(url)) return false;
 
@@ -1298,9 +1299,10 @@ void do_refresh() {
     g_have_reading = true;
     g_last_success_us = now_us();
     publish(true);
-    ESP_LOGI(kTag, "%s %s %d C, humidity %u%%, wind %u", g_city, g_condition,
-             static_cast<int>(g_temperature),
+    ESP_LOGI(kTag, "%s %s %d C, humidity %u%%, wind %u m/s, force %u",
+             g_city, g_condition, static_cast<int>(g_temperature),
              static_cast<unsigned>(g_humidity),
+             static_cast<unsigned>(g_wind_speed),
              static_cast<unsigned>(g_wind_power));
     g_next_refresh_us =
         now_us() + int64_t(CONFIG_MOTO_WEATHER_REFRESH_MINUTES) * 60 * 1'000'000;

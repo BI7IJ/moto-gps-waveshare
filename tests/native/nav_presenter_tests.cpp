@@ -83,7 +83,7 @@ void test_display_pages_map_without_changing_navigation_mode() {
   };
   constexpr std::array<PageCase, 4> cases{{
       {DisplayPage::Navigation, MOTO_UI_PAGE_NAVIGATION},
-      {DisplayPage::Speed, MOTO_UI_PAGE_SPEED},
+      {DisplayPage::Speed, MOTO_UI_PAGE_WEATHER},
       {DisplayPage::Compass, MOTO_UI_PAGE_COMPASS},
       {DisplayPage::Music, MOTO_UI_PAGE_MUSIC},
   }};
