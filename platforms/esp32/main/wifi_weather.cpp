@@ -318,6 +318,9 @@ bool http_get(const char *url) {
   // longer than the AMap endpoints'.
   config.buffer_size = 2048;
   config.buffer_size_tx = 1024;
+  // The fallback IP service refuses requests without a User-Agent. Sending one
+  // on every request is harmless to AMap and open-meteo.
+  config.user_agent = "moto-gps/1.0";
 
   esp_http_client_handle_t client = esp_http_client_init(&config);
   if (client == nullptr) {
@@ -338,20 +341,72 @@ bool http_get(const char *url) {
   return ok;
 }
 
-// The IP endpoint answers with the adcode used by the weather endpoint. In the
-// four municipalities "city" comes back as an empty array and only "province"
-// identifies the location, so both shapes are handled.
+// AMap sometimes answers status=1/info=OK with every location field as an
+// empty array (observed on the phone-hotspot egress). The weather page cannot
+// work without coordinates, so fall back to a service that returns a plain
+// city string and numeric lat/lon. ip-api.com's free endpoint is HTTP-only and
+// requires a User-Agent, which http_get() now sends on every request.
+bool resolve_location_fallback() {
+  char url[128];
+  std::snprintf(url, sizeof(url),
+                "http://ip-api.com/json/?lang=zh-CN"
+                "&fields=status,country,regionName,city,lat,lon");
+  if (!http_get(url)) return false;
+
+  cJSON *root = cJSON_Parse(g_body);
+  if (root == nullptr) {
+    ESP_LOGW(kTag, "fallback IP response is not valid JSON");
+    return false;
+  }
+
+  bool ok = false;
+  const char *status = json_text(root, "status");
+  const char *city = json_text(root, "city");
+  const cJSON *latitude = cJSON_GetObjectItemCaseSensitive(root, "lat");
+  const cJSON *longitude = cJSON_GetObjectItemCaseSensitive(root, "lon");
+  if (status != nullptr && std::strcmp(status, "success") == 0 &&
+      city != nullptr && city[0] != '\0' && cJSON_IsNumber(latitude) &&
+      cJSON_IsNumber(longitude)) {
+    g_latitude = latitude->valuedouble;
+    g_longitude = longitude->valuedouble;
+    g_have_coordinates = g_latitude > -90.0 && g_latitude < 90.0 &&
+                         g_longitude > -180.0 && g_longitude < 180.0;
+    text_store_city(g_city, sizeof(g_city), city);
+    ok = g_have_coordinates && g_city[0] != '\0';
+    if (ok) {
+      ESP_LOGI(kTag, "fallback IP lookup: %s %.4f,%.4f", g_city, g_latitude,
+               g_longitude);
+    } else {
+      ESP_LOGW(kTag, "fallback IP lookup gave unusable coordinates");
+    }
+  } else {
+    const char *message = json_text(root, "message");
+    ESP_LOGW(kTag, "fallback IP lookup rejected: %s",
+             message != nullptr ? message : "unknown");
+  }
+  cJSON_Delete(root);
+  return ok;
+}
+
+// The primary IP endpoint answers with the adcode used by the weather
+// endpoint. In the four municipalities "city" comes back as an empty array and
+// only "province" identifies the location, so both shapes are handled. If that
+// endpoint returns OK but no usable fields, resolve_location_fallback() takes
+// over so the weather page still gets coordinates.
 bool resolve_location() {
   char url[256];
   std::snprintf(url, sizeof(url),
                 "https://restapi.amap.com/v3/ip?key=%s&output=json",
                 CONFIG_MOTO_AMAP_KEY);
-  if (!http_get(url)) return false;
+  if (!http_get(url)) {
+    ESP_LOGW(kTag, "AMap IP lookup request failed; using fallback");
+    return resolve_location_fallback();
+  }
 
   cJSON *root = cJSON_Parse(g_body);
   if (root == nullptr) {
-    ESP_LOGW(kTag, "IP response is not valid JSON");
-    return false;
+    ESP_LOGW(kTag, "IP response is not valid JSON; using fallback");
+    return resolve_location_fallback();
   }
 
   bool ok = false;
@@ -359,6 +414,7 @@ bool resolve_location() {
   const char *adcode = json_text(root, "adcode");
   if (status != nullptr && std::strcmp(status, "1") == 0 && adcode != nullptr &&
       adcode[0] != '\0') {
+    g_have_coordinates = false;
     const char *city = json_text(root, "city");
     const char *province = json_text(root, "province");
     const char *name = city != nullptr && city[0] != '\0' ? city : province;
@@ -382,16 +438,15 @@ bool resolve_location() {
                              g_longitude > -180.0 && g_longitude < 180.0;
       }
     }
-    if (!g_have_coordinates) {
-      ESP_LOGW(kTag, "IP lookup gave no usable rectangle; forecast will fail");
-    }
-    ok = g_city[0] != '\0';
+    ok = g_city[0] != '\0' && g_have_coordinates;
   } else {
     const char *info = json_text(root, "info");
-    ESP_LOGW(kTag, "IP lookup rejected: %s", info != nullptr ? info : "unknown");
+    ESP_LOGW(kTag, "IP lookup rejected: %s; using fallback",
+             info != nullptr ? info : "unknown");
   }
   cJSON_Delete(root);
-  return ok;
+  if (ok) return true;
+  return resolve_location_fallback();
 }
 
 // open-meteo reports a WMO weather code. The page draws from a small CJK

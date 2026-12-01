@@ -47,6 +47,7 @@
 ## 2. 数据来源
 
 - **定位**：高德 `https://restapi.amap.com/v3/ip` —— 只用来拿城市名和 `rectangle`（经纬度矩形，取中心点）
+  - **兜底**：`http://ip-api.com/json/?lang=zh-CN&fields=status,country,regionName,city,lat,lon` —— 高德在手机热点出口下会返回 `status=1, info=OK` 但 `province/city/adcode/rectangle` 全是空数组，此时 `resolve_location_fallback()` 改用该接口取中文城市名和数值经纬度。高德请求失败、响应非法、或有城市名但无有效坐标时同样走兜底。免费接口仅 HTTP，且必须带 User-Agent（`moto-gps/1.0`）
 - **天气**：open-meteo `https://api.open-meteo.com/v1/forecast` —— 免费、无需 key
   - `current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m`
   - `daily=temperature_2m_max,temperature_2m_min&timezone=Asia/Shanghai&forecast_days=1`
@@ -85,6 +86,8 @@
 
 `buffer_size_tx` 这个最容易误判：日志只报 `Connection timed out before data was ready`，看不出是缓冲不足。
 
+所有请求（高德、兜底、open-meteo）统一带 `User-Agent: moto-gps/1.0`。ip-api.com 免费接口没有 User-Agent 会直接拒绝，高德和 open-meteo 对此无要求。
+
 ## 5. 字库
 
 `moto_font_cn_28` 需要同时承载：天气词汇、页面自带文字（当前温度/湿度/风力/东南西北）、连接页标题、以及**任意城市名**。
@@ -96,5 +99,6 @@
 ## 6. 实测
 
 - 天气：`岳阳 晴 23 C, humidity 59%, wind 3 m/s, force 2`（open-meteo 实时风速，2026-12-01 12:15 串口日志）
+- 定位兜底：`IP lookup rejected: OK; using fallback` → `fallback IP lookup: 郴州 25.8435,113.0538` → `郴州 晴 27 C, humidity 50%, wind 3 m/s, force 2`（2026-12-01 15:35，手机热点 `BI7IJiPhone` 出口，高德返回空字段后兜底生效）。注意 IP 定位到的是热点出口所在地，可能与设备实际位置不同
 - 内部堆 26 KiB，静止 0 fps、操作时 25 fps
-- 刷机：`esptool write_flash 0x10000 moto_gps_esp32.bin`，3,210,192 B，`Hash of data verified`
+- 刷机：`esptool write_flash 0x10000 moto_gps_esp32.bin`，3,212,128 B，`Hash of data verified`
