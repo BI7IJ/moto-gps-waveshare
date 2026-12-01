@@ -12,6 +12,7 @@
 #include "esp_timer.h"
 #include "moto_nav_ui.h"
 #include "task_psram.h"
+#include "wifi_weather.h"
 
 namespace {
 constexpr char kTag[] = "phone_nav";
@@ -358,6 +359,9 @@ void PhoneNavBridge::on_link_state(bool active) {
       last_nav_frame_ms_ = 0;
       fallback_suppressed_ = false;
       phone_session_id_ = 0;
+      // With no phone there is no GNSS source; let weather fall back to IP
+      // instead of forecasting for the last ride's coordinates.
+      wifi_weather_clear_phone_position();
       phone_snapshot.network = moto::nav::NetworkState::Offline;
       phone_snapshot.gnss_stale = true;
       phone_snapshot.has_usable_fix = false;
@@ -503,25 +507,12 @@ void PhoneNavBridge::fill_demo_snapshot(moto::nav::NavSnapshot& output,
 void PhoneNavBridge::update_demo(std::uint64_t now_ms) {
   {
     const std::lock_guard<std::mutex> lock(state_mutex_);
-    if (!demo_active_) {
-      const std::uint64_t reference_ms =
-          last_nav_frame_ms_ != 0 ? last_nav_frame_ms_ : link_since_ms_;
-      if (!link_active_ || fallback_suppressed_ || reference_ms == 0 ||
-          now_ms < reference_ms ||
-          now_ms - reference_ms < kNavFallbackTimeoutMs) {
-        return;
-      }
-      // No navigation frame since the phone attached (or since the last one).
-      // Use the built-in fixture so the compass page has speed and heading;
-      // consume_navigation() restores live data as soon as it arrives.
-      ESP_LOGW(kTag, "no nav frame for %u ms; using demo fallback",
-               static_cast<unsigned>(now_ms - reference_ms));
-      snapshot_before_demo_ = snapshot_;
-      demo_active_ = true;
-      fallback_auto_ = true;
-      demo_started_ms_ = now_ms;
-      fill_demo_snapshot(snapshot_, 0);
-    }
+    // The demo is opt-in only. A connected phone that has not started
+    // navigating used to be replaced by a simulated ride after 8 s, and the
+    // screen had no toggle to leave it. Keep the compass page honest: without
+    // a real navigation frame it shows its waiting state until the rider
+    // starts guidance. demo_active_ is now set only by an explicit caller.
+    if (!demo_active_) return;
     const std::uint64_t elapsed_ms = now_ms >= demo_started_ms_
                                          ? now_ms - demo_started_ms_
                                          : 0;
@@ -790,6 +781,11 @@ moto::ble::AckStatus PhoneNavBridge::consume_geometry(
           static_cast<double>(input.view_origin.latitude_e6) / 1'000'000.0,
           static_cast<double>(input.view_origin.longitude_e6) / 1'000'000.0,
       };
+      // A route is pushed when guidance starts, before any MapScene arrives.
+      // Seed the weather position from its rider-centred origin so the first
+      // forecast is for the ride rather than the hotspot gateway city.
+      wifi_weather_set_phone_position(geometry_.origin.latitude_deg,
+                                      geometry_.origin.longitude_deg);
     }
 
     if (!geometry_.active || input.route_token != geometry_.route_token ||
@@ -872,6 +868,18 @@ void PhoneNavBridge::consume_media(const moto::ble::MediaState& input) {
 
 moto::ble::AckStatus PhoneNavBridge::consume_map_scene(
     const moto::ble::MapScene& input) {
+  // The round screen has no GNSS, so a MapScene's rider-centred view origin is
+  // also the best available position for the weather page. Hotspot egress IP
+  // resolves to the carrier gateway city instead of the rider's city.
+  const double scene_latitude =
+      static_cast<double>(input.view_origin.latitude_e6) / 1'000'000.0;
+  const double scene_longitude =
+      static_cast<double>(input.view_origin.longitude_e6) / 1'000'000.0;
+  if (scene_latitude > -90.0 && scene_latitude < 90.0 &&
+      scene_longitude > -180.0 && scene_longitude < 180.0) {
+    wifi_weather_set_phone_position(scene_latitude, scene_longitude);
+  }
+
   std::size_t road_point_count = 0;
   for (const auto& road : input.roads) {
     road_point_count += road.points.size();

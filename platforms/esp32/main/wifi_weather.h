@@ -53,6 +53,21 @@ esp_err_t wifi_link_connect(const char *ssid, const char *password);
 esp_err_t wifi_link_forget(void);
 int wifi_link_is_up(void);
 
+/**
+ * Supplies the phone's current position, delivered over BLE, to the weather
+ * source. The device has no GNSS of its own, so this is the only way to fetch
+ * a forecast for where the rider actually is instead of the hotspot's egress
+ * city. The position is remembered with a timestamp and used while it is
+ * fresh; once the phone disconnects or the fix goes stale, the weather page
+ * falls back to IP-based location.
+ *
+ * Coordinates are GCJ-02, matching the BLE MapScene/RouteGeometry origin.
+ * Safe to call from the BLE callback task.
+ */
+void wifi_weather_set_phone_position(double latitude, double longitude);
+/** Clears the phone fix, e.g. when the BLE link drops. */
+void wifi_weather_clear_phone_position(void);
+
 #ifdef __cplusplus
 }
 #endif

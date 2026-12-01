@@ -91,8 +91,9 @@ cd /d/esp/projects/moto-gps/tools
 | 15:50 | 罗盘页导航帧兜底：手机连上但 8 s 无 NavigationSnapshot 时自动启用内置 demo 路线供速度与航向；真实帧到达自动让位；`moto_demo` 栈 6144→12288 B | 3,212,544 B；串口 `no nav frame for 8005 ms; using demo fallback`，45 s 无栈溢出与重启 |
 | 16:06 | BOOT 翻页栈溢出修复：`moto_boot` 栈 2048→12288 B（PSRAM）；短按回调继承完整导航投影调用链，2 KiB 溢出导致操作即重启 | 3,212,544 B；4 次短按（120–180 ms）全部识别，无栈溢出、无 `Rebooting` |
 | 16:20 | 翻页被拉回修复：`fill_demo_snapshot()` 不再写死 `display_page=Navigation`，保留 `page_changed()` 写入的用户选页；demo 只供速度与航向，不夺页面控制权 | 3,212,560 B；BOOT 与滑动翻页均正常并保持，老板现场验收通过 |
+| 16:44 | demo 改为手动开启：`update_demo()` 不再因 8 s 无帧自动进入演示模式，罗盘页无真实帧时保持等待态（屏幕上原本没有退出入口，自动进入后退不出来）；天气页定位改为手机 GPS 优先——BLE 的 `MapScene.view_origin`/`RouteGeometry` 起点注入天气模块，10 分钟 TTL，断连即清除，高德 regeo 取城市名，无坐标才回退 IP 定位 | 3,213,600 B；手机连上 6.3 s 至 40 s 全程无 `using demo fallback`，无栈溢出与重启；天气页城市显示待老板开导航后现场确认 |
 
-对应源码：`platforms/esp32/main/app_main.cpp`、`board_port_waveshare_1_75c.cpp`、`board_port.h`、`phone_nav_bridge.cpp/.h`、`wifi_weather.cpp`、`shared/nav_ui/src/moto_nav_ui.cpp`、`shared/nav_ui/include/moto_nav_ui.h`。
-验证日志：`D:\工作AGENT\2026-12-01-11-38-57\.embeddedskills\logs\serial\boot-key-2026-12-01.log`、`weather-fallback-2026-12-01.log`、`nav-frame-fallback-2026-12-01.log`、`operational-restart-raw-2026-12-01.log`、`boot-stack-fix-2026-12-01.log`、`page-turn-fix-raw-2026-12-01.log`。
+对应源码：`platforms/esp32/main/app_main.cpp`、`board_port_waveshare_1_75c.cpp`、`board_port.h`、`phone_nav_bridge.cpp/.h`、`wifi_weather.cpp/.h`、`shared/nav_ui/src/moto_nav_ui.cpp`、`shared/nav_ui/include/moto_nav_ui.h`。
+验证日志：`D:\工作AGENT\2026-12-01-11-38-57\.embeddedskills\logs\serial\boot-key-2026-12-01.log`、`weather-fallback-2026-12-01.log`、`nav-frame-fallback-2026-12-01.log`、`operational-restart-raw-2026-12-01.log`、`boot-stack-fix-2026-12-01.log`、`page-turn-fix-raw-2026-12-01.log`、`demo-optin-phone-position-2026-12-01.log`。
 
-注意：罗盘页兜底数据是设备内置演示路线（速度约 12 m/s、航向沿路线），UI 会显示"演示模式"；它不是实时速度与绝对航向，手机 App 开始推送真实导航帧后会自动切回真实数据。
+注意：设备内置演示路线仅在显式调用 `set_demo_active(true)` 时启用（当前 UI 没有该入口，等于默认关闭）；罗盘页无真实导航帧时显示等待态，不再自动进入"演示模式"。天气页城市优先取手机推来的 GCJ-02 坐标，手机断开或坐标超过 10 分钟后回退 IP 定位，此时城市可能显示为热点出口所在地。
