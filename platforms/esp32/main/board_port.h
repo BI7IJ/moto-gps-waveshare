@@ -55,6 +55,9 @@ void board_port_unlock(void);
 /** GPIO3/SYS_OUT is high while the case PWR key is physically held. */
 bool board_port_power_button_pressed(void);
 
+/** GPIO0/BOOT is low while the case BOOT key is physically held. */
+bool board_port_boot_button_pressed(void);
+
 /**
  * True when a panel flush has been in flight for more than three seconds.
  *

@@ -626,22 +626,13 @@ void show_page(moto_ui_page_t page, bool reveal_on_same_page = false) {
     }
 }
 
-void gesture_event(lv_event_t *) {
-    lv_indev_t *indev = lv_indev_active();
-    if(indev == nullptr) return;
-    const lv_dir_t direction = lv_indev_get_gesture_dir(indev);
-    int next = static_cast<int>(ui.page);
-    if(direction == LV_DIR_LEFT) {
-        next = (next + 1) % MOTO_UI_PAGE_COUNT;
-    } else if(direction == LV_DIR_RIGHT) {
-        next = (next + MOTO_UI_PAGE_COUNT - 1) % MOTO_UI_PAGE_COUNT;
-    } else {
-        return;
-    }
+void step_page(int direction) {
+    const int step = direction > 0 ? 1 : -1;
+    int next = (static_cast<int>(ui.page) + step + MOTO_UI_PAGE_COUNT) %
+               MOTO_UI_PAGE_COUNT;
     // The music/altitude page stays hidden until one of those sources has
-    // data. Skip it in the swipe direction instead of jumping to a fixed page,
-    // which used to trap the gesture against a page that was not there.
-    const int step = direction == LV_DIR_LEFT ? 1 : -1;
+    // data. Skip it in the travel direction instead of jumping to a fixed
+    // page, which used to trap the gesture against a page that was not there.
     for(int attempt = 0; attempt < MOTO_UI_PAGE_COUNT &&
                            !page_available(static_cast<moto_ui_page_t>(next));
         ++attempt) {
@@ -652,6 +643,19 @@ void gesture_event(lv_event_t *) {
         ui.page_callback(requested, ui.page_callback_context);
     } else {
         show_page(requested, true);
+    }
+}
+
+void gesture_event(lv_event_t *) {
+    lv_indev_t *indev = lv_indev_active();
+    if(indev == nullptr) return;
+    const lv_dir_t direction = lv_indev_get_gesture_dir(indev);
+    if(direction == LV_DIR_LEFT) {
+        step_page(1);
+    } else if(direction == LV_DIR_RIGHT) {
+        step_page(-1);
+    } else {
+        return;
     }
     reveal_page_dots();
     lv_indev_wait_release(indev);
@@ -3574,6 +3578,10 @@ extern "C" void moto_nav_ui_set_page(moto_ui_page_t page) {
 
 extern "C" moto_ui_page_t moto_nav_ui_get_page(void) {
     return ui.page;
+}
+
+extern "C" void moto_nav_ui_step_page(int direction) {
+    if(ui.screen != nullptr) step_page(direction);
 }
 
 extern "C" void moto_nav_ui_set_page_change_callback(

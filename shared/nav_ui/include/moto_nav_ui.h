@@ -197,6 +197,13 @@ void moto_nav_ui_set_phone_connection(
 void moto_nav_ui_set_reduce_motion(uint8_t reduce_motion);
 void moto_nav_ui_set_page(moto_ui_page_t page);
 moto_ui_page_t moto_nav_ui_get_page(void);
+/**
+ * Move the pager one reachable page forward (direction > 0) or backward.
+ * Uses the same wrap-around and hidden-page skipping as a touch swipe, and
+ * dispatches through the page-change callback so the phone stays in sync.
+ * A caller outside the LVGL task must hold the board's LVGL lock.
+ */
+void moto_nav_ui_step_page(int direction);
 void moto_nav_ui_set_page_change_callback(
     moto_page_change_callback_t callback,
     void *context);

@@ -80,3 +80,13 @@ cd /d/esp/projects/moto-gps/tools
 ## 7. 备份
 
 打包件上传至华为家庭存储：`\\192.168.1.32\家庭共享\_workbuddy\2026-12-01\`
+
+## 8. 定稿后变更（2026-12-01）
+
+| 时间 | 变更 | 固件 / 验证 |
+|---|---|---|
+| 12:15 | 天气页风速单位修复：请求追加 `wind_speed_unit=ms`，日志同时打印风速与风级 | 3,210,192 B；串口实测 `wind 3 m/s, force 2` |
+| 12:35 | BOOT 键功能化：GPIO0 低有效，30–800 ms 短按前进一页并循环；长按不翻页，长按与双击动作待定；滑动翻页逻辑抽成 `moto_nav_ui_step_page()` 共用 | 3,211,184 B；启动日志 `BOOT ready: GPIO0 active low, short press turns page`；物理按键需人工确认 |
+
+对应源码：`platforms/esp32/main/app_main.cpp`、`board_port_waveshare_1_75c.cpp`、`board_port.h`、`shared/nav_ui/src/moto_nav_ui.cpp`、`shared/nav_ui/include/moto_nav_ui.h`。
+验证日志：`D:\工作AGENT\2026-12-01-11-38-57\.embeddedskills\logs\serial\boot-key-2026-12-01.log`。

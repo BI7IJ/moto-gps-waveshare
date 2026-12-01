@@ -39,6 +39,7 @@ extern "C" void moto_nav_ui_set_page(moto_ui_page_t) {}
 extern "C" moto_ui_page_t moto_nav_ui_get_page(void) {
   return MOTO_UI_PAGE_NAVIGATION;
 }
+extern "C" void moto_nav_ui_step_page(int) {}
 extern "C" void moto_nav_ui_set_page_change_callback(
     moto_page_change_callback_t,
     void*) {}

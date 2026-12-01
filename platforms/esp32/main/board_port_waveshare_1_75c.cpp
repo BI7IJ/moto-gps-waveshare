@@ -44,6 +44,9 @@ constexpr std::size_t kLvglExtraPoolBytes = 2U * 1024U * 1024U;
 static_assert(kLvglExtraPoolBytes <= LV_MEM_POOL_EXPAND_SIZE,
               "LVGL TLSF must support the board's extra PSRAM pool");
 constexpr gpio_num_t kPowerButtonGpio = GPIO_NUM_3;
+// Waveshare's side BOOT key pulls GPIO0 low through the board's pull-up. It
+// stays a ROM strap pin during reset, but is a plain input once the app runs.
+constexpr gpio_num_t kBootButtonGpio = GPIO_NUM_0;
 // J3 pin 11 in Waveshare's public schematic connects the CO5300 TE output
 // directly to ESP32-S3 GPIO13.  DCS 0x35 (sent below) enables a short vertical
 // blanking pulse on this line.
@@ -833,6 +836,22 @@ esp_err_t initialize_power_control() {
            "PWR ready: GPIO3 hold 3 s software off, AXP2101 hold 4 s hard off");
   return ESP_OK;
 }
+
+esp_err_t initialize_boot_button() {
+  gpio_config_t button_config{};
+  button_config.pin_bit_mask = 1ULL << kBootButtonGpio;
+  button_config.mode = GPIO_MODE_INPUT;
+  // The key is active low: the board holds GPIO0 high and the switch pulls it
+  // to ground. The internal pull-up backs up the external resistor so an
+  // unpressed key can never be mistaken for a tap; no pull-down is enabled.
+  button_config.pull_up_en = GPIO_PULLUP_ENABLE;
+  button_config.pull_down_en = GPIO_PULLDOWN_DISABLE;
+  button_config.intr_type = GPIO_INTR_DISABLE;
+  ESP_RETURN_ON_ERROR(gpio_config(&button_config), kTag,
+                      "BOOT GPIO0 input configuration failed");
+  ESP_LOGI(kTag, "BOOT ready: GPIO0 active low, short press turns page");
+  return ESP_OK;
+}
 }  // namespace
 
 extern "C" bool board_port_display_wedged(void) {
@@ -927,6 +946,8 @@ extern "C" esp_err_t board_port_init(void) {
   }
   ESP_RETURN_ON_ERROR(initialize_power_control(), kTag,
                       "PWR/AXP2101 control initialization failed");
+  ESP_RETURN_ON_ERROR(initialize_boot_button(), kTag,
+                      "BOOT button initialization failed");
 
   // Establish black before the display worker is allowed to perform its first
   // refresh.  The app replaces this with the animated boot scene while the
@@ -1000,6 +1021,11 @@ extern "C" bool board_port_power_button_pressed(void) {
   // Official schematic: PWRON -> R12/BSS138/R9 -> SYS_OUT -> GPIO3. The
   // inverter stage makes SYS_OUT high for the duration of a physical press.
   return gpio_get_level(kPowerButtonGpio) != 0;
+}
+
+extern "C" bool board_port_boot_button_pressed(void) {
+  // BOOT key is wired active low on GPIO0 and released high by the pull-up.
+  return gpio_get_level(kBootButtonGpio) == 0;
 }
 
 extern "C" esp_err_t board_port_power_off(void) {

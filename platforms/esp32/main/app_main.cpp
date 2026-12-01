@@ -22,6 +22,11 @@
 namespace {
 constexpr char kTag[] = "moto_gps";
 constexpr std::uint64_t kPowerHoldMs = 3'000;
+// BOOT is deliberately a short-press-only key for now. Long press and double
+// press are reserved: they log but do not change the page.
+constexpr std::uint64_t kBootShortPressMinMs = 30;
+constexpr std::uint64_t kBootShortPressMaxMs = 800;
+constexpr std::uint64_t kBootPollMs = 10;
 
 moto::ble::AckStatus receive_phone_message(
     const moto::ble::ReassembledMessage& message, void* context) {
@@ -170,6 +175,54 @@ void power_button_task(void*) {
       esp_deep_sleep_start();
     }
     vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+void boot_button_task(void*) {
+  // Ignore a BOOT key already held at power-on: the same line is the ROM
+  // strap pin, so a press spanning reset belongs to the boot flow, not to
+  // the pager. Arm detection only after the line has been seen released.
+  bool released_once = false;
+  bool pressed = false;
+  std::uint64_t pressed_since_ms = 0;
+  while (true) {
+    const std::uint64_t now_ms =
+        static_cast<std::uint64_t>(esp_timer_get_time()) / 1'000U;
+    if (!board_port_boot_button_pressed()) {
+      released_once = true;
+      if (pressed) {
+        const std::uint64_t held_ms = now_ms - pressed_since_ms;
+        pressed = false;
+        if (held_ms < kBootShortPressMinMs) {
+          ESP_LOGI(kTag, "BOOT tap ignored: %u ms glitch",
+                   static_cast<unsigned>(held_ms));
+        } else if (held_ms <= kBootShortPressMaxMs) {
+          ESP_LOGI(kTag, "BOOT short press %u ms; next page",
+                   static_cast<unsigned>(held_ms));
+          if (board_port_lock(UINT32_MAX)) {
+            moto_nav_ui_step_page(1);
+            board_port_unlock();
+          } else {
+            ESP_LOGW(kTag, "BOOT page turn skipped: LVGL lock unavailable");
+          }
+        } else {
+          // Reserved for a future action; do not turn the page on a long hold.
+          ESP_LOGI(kTag, "BOOT held %u ms; long press unassigned",
+                   static_cast<unsigned>(held_ms));
+        }
+      }
+      vTaskDelay(pdMS_TO_TICKS(kBootPollMs));
+      continue;
+    }
+    if (!released_once) {
+      vTaskDelay(pdMS_TO_TICKS(kBootPollMs));
+      continue;
+    }
+    if (!pressed) {
+      pressed = true;
+      pressed_since_ms = now_ms;
+    }
+    vTaskDelay(pdMS_TO_TICKS(kBootPollMs));
   }
 }
 } // namespace
@@ -327,6 +380,10 @@ extern "C" void app_main(void) {
   if (create_task_in_psram(power_button_task, "moto_power", 3'072, nullptr, 3) ==
       nullptr) {
     ESP_LOGW(kTag, "PWR long-hold task could not start");
+  }
+  if (create_task_in_psram(boot_button_task, "moto_boot", 2'048, nullptr, 3) ==
+      nullptr) {
+    ESP_LOGW(kTag, "BOOT short-press task could not start");
   }
 
   ESP_LOGI(kTag,
