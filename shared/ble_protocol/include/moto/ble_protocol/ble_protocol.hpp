@@ -118,6 +118,7 @@ enum class MessageType : std::uint8_t {
   MapScene = 0x14,
   AltitudeState = 0x15,
   LocationFix = 0x16,
+  RiderTelemetry = 0x17,
   DeviceCommand = 0x20,
 };
 
@@ -565,6 +566,50 @@ struct LocationFix {
   bool operator==(const LocationFix& rhs) const noexcept;
 };
 
+enum class TelemetryFlag : std::uint8_t {
+  // The point is a usable fix. Without it the coordinates are informational
+  // and the weather page must ignore them.
+  TelemetryHasFix = 1U << 0U,
+  TelemetryHasSpeed = 1U << 1U,
+  TelemetryHasHeading = 1U << 2U,
+};
+
+constexpr std::uint8_t kKnownTelemetryFlags =
+    static_cast<std::uint8_t>(TelemetryFlag::TelemetryHasFix) |
+    static_cast<std::uint8_t>(TelemetryFlag::TelemetryHasSpeed) |
+    static_cast<std::uint8_t>(TelemetryFlag::TelemetryHasHeading);
+
+// How the phone produced the heading. A GNSS course is absolute only while
+// moving; a magnetic heading also points north at standstill but is affected
+// by nearby steel and magnets, so the device treats the two differently.
+enum class HeadingSource : std::uint8_t {
+  None = 0,
+  GnssCourse = 1,
+  Magnetic = 2,
+};
+
+// Continuous phone sensor stream (about 1 Hz) sent while a phone is connected
+// and no route is active. The compass page anchors its gyroscope to the phone
+// heading and shows the phone speed; the weather page resolves the rider's
+// city from the point. A live NavigationSnapshot always takes precedence over
+// this frame. Speed is in tenths of a kilometre per hour, heading is in
+// centidegrees in [0, 36000), accuracy is decimetres and heading accuracy is
+// whole degrees.
+struct RiderTelemetry {
+  CoordinateSystem coordinate_system = CoordinateSystem::Wgs84;
+  GeoPointE6 point;
+  std::uint16_t accuracy_dm = 0;
+  std::uint16_t speed_deci_kph = 0;
+  std::uint16_t heading_cdeg = 0;
+  std::uint8_t flags = 0;
+  HeadingSource heading_source = HeadingSource::None;
+  std::uint8_t heading_accuracy_deg = 0;
+
+  bool operator==(const RiderTelemetry& rhs) const noexcept;
+};
+
+constexpr std::uint16_t kTelemetryMaxHeadingCdeg = 36'000;
+
 enum class DeviceCommandKind : std::uint8_t {
   PageSelected = 0,
   Tap = 1,
@@ -602,6 +647,7 @@ using Message = std::variant<ConnectionStatus,
                              MapScene,
                              AltitudeState,
                              LocationFix,
+                             RiderTelemetry,
                              DeviceCommand>;
 
 using MessageResult = Result<Message>;

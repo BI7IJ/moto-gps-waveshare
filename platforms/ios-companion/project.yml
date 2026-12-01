@@ -1,0 +1,66 @@
+name: PeripheralDataFlow
+
+options:
+  bundleIdPrefix: org.example
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+packages:
+  MotoNavigationCore:
+    path: ../ios
+
+targets:
+  PeripheralDataFlow:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+      - path: ../../shared/ble_protocol/src/ble_protocol.cpp
+      - path: ../../NOTICE
+        buildPhase: resources
+      - path: ../../LICENSE.md
+        buildPhase: resources
+      - path: ../../THIRD_PARTY_NOTICES.md
+        buildPhase: resources
+    dependencies:
+      - package: MotoNavigationCore
+        product: MotoNavigationCore
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: 外设数据流
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen: {}
+        NSLocationWhenInUseUsageDescription: 「外设数据流」需要定位来把位置、速度、航向和海拔发送给圆屏。
+        NSLocationAlwaysAndWhenInUseUsageDescription: 锁屏或切换应用时，「外设数据流」需要继续读取位置与航向并发送给圆屏。
+        NSBluetoothAlwaysUsageDescription: 「外设数据流」使用蓝牙连接车把上的 ESP32 圆屏设备。
+        UIBackgroundModes:
+          - location
+          - bluetooth-central
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.peripheraldataflow
+        PRODUCT_NAME: PeripheralDataFlow
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        SWIFT_VERSION: 5.0
+        SWIFT_STRICT_CONCURRENCY: targeted
+        SWIFT_OBJC_BRIDGING_HEADER: App/PeripheralDataFlow-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/../../shared/ble_protocol/include
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
+        CLANG_CXX_LIBRARY: libc++
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+        TARGETED_DEVICE_FAMILY: "1"

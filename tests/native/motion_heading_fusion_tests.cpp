@@ -136,11 +136,43 @@ void test_stationary_freeze_holds_heading_until_riding_resumes() {
 
 }  // namespace
 
+void test_magnetic_heading_anchors_a_parked_bike() {
+  MotionHeadingFusion fusion;
+  // Gyro runs before any phone frame: a local zero with no north reference.
+  feed_rate(fusion, 90.0F, 8, 248);
+  // Parked, phone compass says north-east. The first absolute anchor snaps.
+  fusion.anchor(45.0F, 0.0F, true, /*absolute_heading=*/true);
+  CHECK(std::abs(fusion.heading_deg() - 45.0F) < 0.01F);
+  // Parked: the gyro stays frozen and the dial holds.
+  feed_rate(fusion, 90.0F, 256, 504);
+  CHECK(std::abs(fusion.heading_deg() - 45.0F) < 0.01F);
+  // A later compass reading while still parked is followed progressively,
+  // not ignored as a stale course would be.
+  fusion.anchor(135.0F, 0.0F, true, /*absolute_heading=*/true);
+  CHECK(fusion.heading_deg() > 45.0F);
+  CHECK(fusion.heading_deg() < 135.0F);
+}
+
+void test_magnetic_heading_converges_without_snapping() {
+  MotionHeadingFusion fusion;
+  fusion.anchor(10.0F, 0.0F, true, /*absolute_heading=*/true);
+  for (int i = 0; i < 40; ++i) {
+    fusion.anchor(20.0F, 0.0F, true, /*absolute_heading=*/true);
+  }
+  CHECK(std::abs(fusion.heading_deg() - 20.0F) < 0.5F);
+  // Pulling away switches to a GNSS course; the course becomes the reference
+  // again and the first moving fix replaces the parked heading at once.
+  fusion.anchor(300.0F, 8.0F, true);
+  CHECK(std::abs(fusion.heading_deg() - 300.0F) < 0.01F);
+}
+
 int main() {
   test_fast_gyro_turn_and_wrap();
   test_stationary_phone_course_does_not_drag_handlebar_heading();
   test_moving_phone_course_corrects_gyro_drift_progressively();
   test_first_phone_course_replaces_gyro_local_zero();
+  test_magnetic_heading_anchors_a_parked_bike();
+  test_magnetic_heading_converges_without_snapping();
   test_unusable_course_never_anchors();
   test_forward_facing_mount_yaw_does_not_reverse_at_zero_z();
   test_large_sensor_gap_is_not_integrated();

@@ -49,6 +49,7 @@
 - **定位优先级**：
   1. **手机 GPS（首选）**，两条来源，都经 `phone_nav_bridge` 调用 `wifi_weather_set_phone_position()` 缓存坐标（TTL 10 分钟，手机断连即清除）：
      - **空闲时**：手机 App 连上设备且未在导航时，每 5 分钟通过 BLE `LocationFix`（0x16）推送一次 WGS-84 粗定位（公里级精度），由 `consume_location()` 接收。**需要 iOS App 为含该消息的版本（2026-12-01 之后的源码构建）；预编译 IPA v0.3.1 不发此消息。**
+     - **空闲时（主路径，2026-12-01 起）**：独立 iPhone App「外设数据流」每秒通过 BLE `RiderTelemetry`（0x17）推送 WGS-84 坐标（精度 ≤ 500 m 才算有效），由 `consume_telemetry()` 接收并刷新同一缓存；导航 App 开始导航后该帧自动让位。圆屏串口可见 `phone_nav: telemetry: WGS-84 ...`
      - **导航时**：`MapScene.view_origin` 或 `RouteGeometry` 起点（GCJ-02）。
      `resolve_location()` 用该坐标请求天气（WGS-84；GCJ-02 来源直接近似使用），并用高德 `v3/geocode/regeo` 取中文城市名（WGS-84 来源先经 `shared/coordinates` 转 GCJ-02）。设备本身无 GNSS，这是唯一能反映骑行者真实位置的数据源——热点出口 IP 常常落在运营商网关城市（手机上在岳阳，出口却在郴州）。城市名反查失败不影响天气请求，只是保留上一次城市名。
   2. **高德 IP**：无手机坐标时 `https://restapi.amap.com/v3/ip` —— 拿城市名和 `rectangle`（经纬度矩形，取中心点）

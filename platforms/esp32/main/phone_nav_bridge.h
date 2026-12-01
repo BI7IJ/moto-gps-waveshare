@@ -68,6 +68,13 @@ class PhoneNavBridge {
   // Idle phone GNSS fix (no route active). Feeds the weather page only; the
   // navigation snapshot keeps reporting that no route is running.
   void consume_location(const moto::ble::LocationFix& input);
+  // Continuous idle phone sensor stream (about 1 Hz): anchors the compass to
+  // the phone heading, feeds phone speed and keeps the weather page positioned.
+  // Live guidance (NavigationSnapshot with a destination) always wins.
+  void consume_telemetry(const moto::ble::RiderTelemetry& input);
+  // Requires state_mutex_. True while a NavigationSnapshot carrying a
+  // destination arrived recently, i.e. the navigation app owns speed/heading.
+  bool guidance_live_locked(std::uint64_t now_ms) const noexcept;
   moto::ble::AckStatus consume_map_scene(const moto::ble::MapScene& input);
   // Requires state_mutex_. This helper never calls LVGL or the BLE sender.
   void apply_geometry_locked(moto::nav::NavSnapshot& target);
@@ -138,4 +145,13 @@ class PhoneNavBridge {
   std::uint64_t last_nav_frame_ms_ = 0;
   bool fallback_auto_ = false;
   bool fallback_suppressed_ = false;
+  // RiderTelemetry bookkeeping. Monotonic timestamp of the last idle sensor
+  // frame; zero means no frame on this link. Values are retained so an idle
+  // navigation app's periodic snapshot cannot blank them between frames.
+  std::uint64_t last_telemetry_ms_ = 0;
+  std::uint64_t last_telemetry_log_ms_ = 0;
+  float telemetry_speed_mps_ = 0.0F;
+  float telemetry_accuracy_m_ = 0.0F;
+  bool telemetry_has_fix_ = false;
+  bool nav_frame_has_destination_ = false;
 };

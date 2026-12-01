@@ -492,6 +492,35 @@ Error validate(const LocationFix& value) {
   return valid_geo_point(value.point) ? Error::None : Error::OutOfRange;
 }
 
+Error validate(const RiderTelemetry& value) {
+  if (!valid_coordinate_system(value.coordinate_system)) {
+    return Error::InvalidEnum;
+  }
+  if ((value.flags & ~kKnownTelemetryFlags) != 0) {
+    return Error::InvalidEnum;
+  }
+  switch (value.heading_source) {
+    case HeadingSource::None:
+    case HeadingSource::GnssCourse:
+    case HeadingSource::Magnetic:
+      break;
+    default:
+      return Error::InvalidEnum;
+  }
+  // A point outside the WGS-84 range is a bug on the phone, but a frame that
+  // carries no fix is allowed to leave the point at zero.
+  if (!valid_geo_point(value.point) &&
+      (value.flags & static_cast<std::uint8_t>(TelemetryFlag::TelemetryHasFix)) != 0) {
+    return Error::OutOfRange;
+  }
+  if ((value.flags & static_cast<std::uint8_t>(TelemetryFlag::TelemetryHasHeading)) != 0 &&
+      (value.heading_cdeg >= kTelemetryMaxHeadingCdeg ||
+       value.heading_source == HeadingSource::None)) {
+    return Error::OutOfRange;
+  }
+  return Error::None;
+}
+
 Error validate(const DeviceCommand& value) {
   if (!valid_command_kind(value.kind) || !valid_display_page(value.page)) {
     return Error::InvalidEnum;
@@ -635,6 +664,16 @@ BytesResult encode_payload(const T& value) {
     writer.s32(value.point.latitude_e6);
     writer.s32(value.point.longitude_e6);
     writer.u16(value.accuracy_dm);
+  } else if constexpr (std::is_same_v<T, RiderTelemetry>) {
+    writer.u8(static_cast<std::uint8_t>(value.coordinate_system));
+    writer.s32(value.point.latitude_e6);
+    writer.s32(value.point.longitude_e6);
+    writer.u16(value.accuracy_dm);
+    writer.u16(value.speed_deci_kph);
+    writer.u16(value.heading_cdeg);
+    writer.u8(value.flags);
+    writer.u8(static_cast<std::uint8_t>(value.heading_source));
+    writer.u8(value.heading_accuracy_deg);
   } else if constexpr (std::is_same_v<T, DeviceCommand>) {
     writer.u8(static_cast<std::uint8_t>(value.kind));
     writer.u16(value.command_id);
@@ -1486,6 +1525,14 @@ bool LocationFix::operator==(const LocationFix& rhs) const noexcept {
          std::tie(rhs.coordinate_system, rhs.point, rhs.accuracy_dm);
 }
 
+bool RiderTelemetry::operator==(const RiderTelemetry& rhs) const noexcept {
+  return std::tie(coordinate_system, point, accuracy_dm, speed_deci_kph,
+                  heading_cdeg, flags, heading_source, heading_accuracy_deg) ==
+         std::tie(rhs.coordinate_system, rhs.point, rhs.accuracy_dm,
+                  rhs.speed_deci_kph, rhs.heading_cdeg, rhs.flags,
+                  rhs.heading_source, rhs.heading_accuracy_deg);
+}
+
 bool DeviceCommand::operator==(const DeviceCommand& rhs) const noexcept {
   return std::tie(kind, command_id, page, x, y, event_time_ms) ==
          std::tie(rhs.kind, rhs.command_id, rhs.page, rhs.x, rhs.y,
@@ -1518,6 +1565,24 @@ MessageResult decode_location_fix(ByteView payload) {
   return decoded_result(std::move(value), reader);
 }
 
+MessageResult decode_rider_telemetry(ByteView payload) {
+  Reader reader(payload);
+  RiderTelemetry value;
+  if (begin_payload(reader)) {
+    value.coordinate_system =
+        static_cast<CoordinateSystem>(reader.u8());
+    value.point = {reader.s32(), reader.s32()};
+    value.accuracy_dm = reader.u16();
+    value.speed_deci_kph = reader.u16();
+    value.heading_cdeg = reader.u16();
+    value.flags = reader.u8();
+    value.heading_source = static_cast<HeadingSource>(reader.u8());
+    value.heading_accuracy_deg = reader.u8();
+    reader.require_end();
+  }
+  return decoded_result(std::move(value), reader);
+}
+
 MessageType message_type(const Message& message) noexcept {
   return std::visit(
       [](const auto& value) {
@@ -1542,6 +1607,8 @@ MessageType message_type(const Message& message) noexcept {
           return MessageType::AltitudeState;
         } else if constexpr (std::is_same_v<T, LocationFix>) {
           return MessageType::LocationFix;
+        } else if constexpr (std::is_same_v<T, RiderTelemetry>) {
+          return MessageType::RiderTelemetry;
         } else {
           return MessageType::DeviceCommand;
         }
@@ -1570,6 +1637,7 @@ MessageResult decode_message(MessageType type, ByteView payload) {
     case MessageType::MapScene: return decode_map_scene(payload);
     case MessageType::AltitudeState: return decode_altitude_state(payload);
     case MessageType::LocationFix: return decode_location_fix(payload);
+    case MessageType::RiderTelemetry: return decode_rider_telemetry(payload);
     case MessageType::DeviceCommand:
       return decode_device_command(payload);
   }

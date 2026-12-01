@@ -21,6 +21,11 @@ int board_lock_count = 0;
 bool board_lock_available = true;
 std::string last_road_name;
 uint16_t last_heading_deg = 0;
+uint16_t last_speed_kph = 0;
+int weather_position_updates = 0;
+double last_phone_latitude = 0.0;
+double last_phone_longitude = 0.0;
+bool last_phone_position_wgs84 = false;
 uint8_t last_route_point_count = 0;
 uint8_t last_road_point_count = 0;
 uint8_t last_road_polyline_count = 0;
@@ -62,6 +67,25 @@ extern "C" bool board_port_lock(uint32_t) {
 
 extern "C" void board_port_unlock(void) { board_mutex.unlock(); }
 
+// The weather module is not linked into this test binary. Record what the
+// bridge hands over so tests can prove the phone position reaches it.
+extern "C" void wifi_weather_set_phone_position(double latitude,
+                                                double longitude,
+                                                int wgs84) {
+  const std::lock_guard<std::mutex> lock(probe_mutex);
+  ++weather_position_updates;
+  last_phone_latitude = latitude;
+  last_phone_longitude = longitude;
+  last_phone_position_wgs84 = wgs84 != 0;
+}
+
+extern "C" void wifi_weather_clear_phone_position(void) {
+  const std::lock_guard<std::mutex> lock(probe_mutex);
+  weather_position_updates = 0;
+  last_phone_latitude = 0.0;
+  last_phone_longitude = 0.0;
+}
+
 extern "C" void moto_nav_ui_create(void) {}
 extern "C" void moto_nav_ui_show_boot_screen(void) {}
 extern "C" void moto_nav_ui_show_power_off_screen(void) {}
@@ -76,6 +100,7 @@ extern "C" void moto_nav_ui_set_state(const moto_ui_state_t* state) {
                        ? ""
                        : state->next_road_name;
   last_heading_deg = state->heading_deg;
+  last_speed_kph = state->speed_kph;
   last_route_point_count = state->route_point_count;
   last_road_point_count = state->road_point_count;
   last_road_polyline_count = state->road_polyline_count;
@@ -161,6 +186,11 @@ void reset_phone_nav_bridge_probe() {
   board_lock_available = true;
   last_road_name.clear();
   last_heading_deg = 0;
+  last_speed_kph = 0;
+  weather_position_updates = 0;
+  last_phone_latitude = 0.0;
+  last_phone_longitude = 0.0;
+  last_phone_position_wgs84 = false;
   last_route_point_count = 0;
   last_road_point_count = 0;
   last_road_polyline_count = 0;
@@ -247,6 +277,25 @@ std::string phone_nav_bridge_last_road_name() {
 uint16_t phone_nav_bridge_last_heading_deg() {
   const std::lock_guard<std::mutex> lock(probe_mutex);
   return last_heading_deg;
+}
+
+uint16_t phone_nav_bridge_last_speed_kph() {
+  const std::lock_guard<std::mutex> lock(probe_mutex);
+  return last_speed_kph;
+}
+
+int phone_nav_bridge_weather_position_updates() {
+  const std::lock_guard<std::mutex> lock(probe_mutex);
+  return weather_position_updates;
+}
+
+void phone_nav_bridge_last_phone_position(double& latitude,
+                                          double& longitude,
+                                          bool& wgs84) {
+  const std::lock_guard<std::mutex> lock(probe_mutex);
+  latitude = last_phone_latitude;
+  longitude = last_phone_longitude;
+  wgs84 = last_phone_position_wgs84;
 }
 
 uint8_t phone_nav_bridge_last_route_point_count() {

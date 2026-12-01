@@ -7,7 +7,7 @@
 | 内容 | 路径 |
 |---|---|
 | 工程根目录 | `D:\esp\projects\moto-gps` |
-| 定稿固件 | `platforms\esp32\build\moto_gps_esp32.bin`（3,209,120 B） |
+| 定稿固件 | `platforms\esp32\build\moto_gps_esp32.bin`（3,218,720 B，含 2026-12-01 全部变更） |
 | 启动器 | `platforms\esp32\build\bootloader\bootloader.bin` |
 | 分区表 | `platforms\esp32\build\partition_table\partition-table.bin` |
 | 天气页说明 | `docs\weather-page.md` |
@@ -93,6 +93,7 @@ cd /d/esp/projects/moto-gps/tools
 | 16:20 | 翻页被拉回修复：`fill_demo_snapshot()` 不再写死 `display_page=Navigation`，保留 `page_changed()` 写入的用户选页；demo 只供速度与航向，不夺页面控制权 | 3,212,560 B；BOOT 与滑动翻页均正常并保持，老板现场验收通过 |
 | 16:44 | demo 改为手动开启：`update_demo()` 不再因 8 s 无帧自动进入演示模式，罗盘页无真实帧时保持等待态（屏幕上原本没有退出入口，自动进入后退不出来）；天气页定位改为手机 GPS 优先——BLE 的 `MapScene.view_origin`/`RouteGeometry` 起点注入天气模块，10 分钟 TTL，断连即清除，高德 regeo 取城市名，无坐标才回退 IP 定位 | 3,213,600 B；手机连上 6.3 s 至 40 s 全程无 `using demo fallback`，无栈溢出与重启；天气页城市显示待老板开导航后现场确认 |
 | 17:40 | 空闲 GPS 上报：BLE 协议新增 `LocationFix`（0x16，WGS-84 + 精度）；iOS 端 `DeviceLocationReporter` 在设备已连接且未导航时每 5 分钟报一次粗定位；设备 `consume_location()` 注入天气模块，逆地理编码前经 `shared/coordinates` 转 GCJ-02（该库首次链接进固件） | 3,216,864 B；刷机后 BLE 握手/心跳正常（旧 App 不发该消息，向后兼容），无崩溃。**端到端需重新构建 iOS App**；预编译 IPA v0.3.1 不发 `LocationFix`，未重建前天气页仍回退 IP 定位 |
+| 19:40 | 空闲传感流：BLE 协议新增 `RiderTelemetry`（0x17：WGS-84 坐标、精度、速度、航向、航向来源、航向精度）；设备 `consume_telemetry()` 在无导航时用手机航向锚定陀螺融合（磁力航向静止也锚定，`MotionHeadingFusion::anchor` 新增 `absolute_heading`）、取手机速度、把坐标喂天气页；优先级 导航帧(带目的地) > 传感帧 > 纯陀螺；5 s 无帧清速度并记 `telemetry stale`；导航 App 空闲快照不再清零传感数据。新建独立 iPhone App「外设数据流」`platforms/ios-companion/`（1 Hz 发 0x17 + 0x15，锁屏后台，支架朝向校准） | 3,218,720 B；PC 端 bleak 探针 `scripts/tools/moto_ble_telemetry_probe.py` 真机端到端：握手 → `telemetry: ... speed=36.0kph heading=90.0 course` → `... heading=180.0 magnetic` → 心跳保持、传感停发后 `telemetry stale: no sensor frame for 5000 ms`，无崩溃。iOS App 本机无法编译，需 macOS/Actions 出 IPA |
 
 对应源码：`platforms/esp32/main/app_main.cpp`、`board_port_waveshare_1_75c.cpp`、`board_port.h`、`phone_nav_bridge.cpp/.h`、`wifi_weather.cpp/.h`、`shared/nav_ui/src/moto_nav_ui.cpp`、`shared/nav_ui/include/moto_nav_ui.h`。
 验证日志：`D:\工作AGENT\2026-12-01-11-38-57\.embeddedskills\logs\serial\boot-key-2026-12-01.log`、`weather-fallback-2026-12-01.log`、`nav-frame-fallback-2026-12-01.log`、`operational-restart-raw-2026-12-01.log`、`boot-stack-fix-2026-12-01.log`、`page-turn-fix-raw-2026-12-01.log`、`demo-optin-phone-position-2026-12-01.log`。

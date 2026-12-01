@@ -117,6 +117,43 @@ MediaState media_fixture() {
   return value;
 }
 
+LocationFix location_fix_fixture() {
+  LocationFix value;
+  value.coordinate_system = CoordinateSystem::Wgs84;
+  value.point = {36'651'000, 11'700'000};
+  value.accuracy_dm = 80;
+  return value;
+}
+
+RiderTelemetry rider_telemetry_fixture() {
+  RiderTelemetry value;
+  value.coordinate_system = CoordinateSystem::Wgs84;
+  value.point = {36'651'000, 11'700'000};
+  value.accuracy_dm = 60;
+  value.speed_deci_kph = 423;
+  value.heading_cdeg = 27'540;
+  value.flags = static_cast<std::uint8_t>(TelemetryFlag::TelemetryHasFix) |
+                static_cast<std::uint8_t>(TelemetryFlag::TelemetryHasSpeed) |
+                static_cast<std::uint8_t>(TelemetryFlag::TelemetryHasHeading);
+  value.heading_source = HeadingSource::GnssCourse;
+  value.heading_accuracy_deg = 12;
+  return value;
+}
+
+RiderTelemetry rider_telemetry_parked_fixture() {
+  // Parked: no GNSS course, the phone compass supplies north. Speed is still
+  // reported (zero) so the device keeps its parked hysteresis fed.
+  RiderTelemetry value;
+  value.point = {-1'000, 2'000};
+  value.speed_deci_kph = 0;
+  value.heading_cdeg = 9'000;
+  value.flags = static_cast<std::uint8_t>(TelemetryFlag::TelemetryHasSpeed) |
+                static_cast<std::uint8_t>(TelemetryFlag::TelemetryHasHeading);
+  value.heading_source = HeadingSource::Magnetic;
+  value.heading_accuracy_deg = 35;
+  return value;
+}
+
 MapScene map_scene_fixture() {
   MapScene value;
   value.scene_revision = 7;
@@ -324,6 +361,9 @@ void test_all_message_round_trips() {
       Message{traffic_fixture()},
       Message{media_fixture()},
       Message{map_scene_fixture()},
+      Message{location_fix_fixture()},
+      Message{rider_telemetry_fixture()},
+      Message{rider_telemetry_parked_fixture()},
       Message{command_fixture()},
   };
   for (const Message& message : messages) {
@@ -339,6 +379,31 @@ void test_all_message_round_trips() {
       CHECK(decoded.value == message);
     }
   }
+}
+
+void test_rider_telemetry_payload_layout() {
+  const Bytes encoded = encode_or_fail(Message{rider_telemetry_fixture()});
+  // coordinate system, two 32-bit coordinates, accuracy, speed, heading,
+  // flags, heading source, heading accuracy.
+  CHECK(encoded.size() == 18);
+  CHECK(message_type(Message{rider_telemetry_fixture()}) ==
+        MessageType::RiderTelemetry);
+  // A frame without a fix carries placeholder coordinates that the device
+  // must ignore; the decoder itself still accepts the frame.
+  const Bytes parked = encode_or_fail(Message{rider_telemetry_parked_fixture()});
+  const MessageResult decoded =
+      decode_message(MessageType::RiderTelemetry, ByteView(parked));
+  CHECK(decoded.ok());
+
+  RiderTelemetry broken = rider_telemetry_fixture();
+  broken.heading_cdeg = 36'000;
+  CHECK(!encode_message(Message{broken}).ok());
+  broken = rider_telemetry_fixture();
+  broken.heading_source = HeadingSource::None;
+  CHECK(!encode_message(Message{broken}).ok());
+  broken = rider_telemetry_fixture();
+  broken.point = {-91'000'000, 0};
+  CHECK(!encode_message(Message{broken}).ok());
 }
 
 void test_golden_vectors() {
@@ -598,6 +663,7 @@ int main(int argc, char** argv) {
   test_uuid_contract();
   test_crc_and_sequence_primitives();
   test_all_message_round_trips();
+  test_rider_telemetry_payload_layout();
   test_golden_vectors();
   test_fragmentation_and_reassembly();
   test_full_map_scene_budget_and_reassembly();

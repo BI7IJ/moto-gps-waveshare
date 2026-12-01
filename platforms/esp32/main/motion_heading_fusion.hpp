@@ -17,14 +17,19 @@ class MotionHeadingFusion {
     initialized_ = false;
     has_phone_reference_ = false;
     has_moving_course_ = false;
+    has_absolute_reference_ = false;
     stationary_ = false;
     heading_deg_ = 0.0F;
     filtered_rate_dps_ = 0.0F;
     last_sample_ms_ = 0;
   }
 
+  // absolute_heading marks a phone compass reading (magnetometer), which
+  // points north even while parked. It is the only reference that may pull
+  // a stationary display: without it the compass page never leaves the gyro's
+  // local zero until the bike moves.
   void anchor(float phone_heading_deg, float speed_mps,
-              bool usable_fix) noexcept {
+              bool usable_fix, bool absolute_heading = false) noexcept {
     if (!usable_fix || !std::isfinite(phone_heading_deg)) {
       return;
     }
@@ -46,17 +51,21 @@ class MotionHeadingFusion {
     // Its local zero must never be mistaken for an absolute phone reference.
     // Likewise, the first course after pulling away replaces a stationary
     // placeholder immediately, so an east/west route is not drawn behind us.
-    if (!has_phone_reference_ || (moving_course && !has_moving_course_)) {
+    // The first compass reading while parked does the same, so the dial jumps
+    // to true north instead of easing there from an arbitrary local zero.
+    if (!has_phone_reference_ || (moving_course && !has_moving_course_) ||
+        (absolute_heading && !has_absolute_reference_ && !moving_course)) {
       heading_deg_ = phone;
       initialized_ = true;
       has_phone_reference_ = true;
       has_moving_course_ = moving_course;
+      has_absolute_reference_ = absolute_heading;
       return;
     }
 
     // A course is trustworthy only once the receiver is actually moving.
     // Correct drift progressively to avoid a visible snap during a bend.
-    if (moving_course) {
+    if (moving_course || absolute_heading) {
       const float error = shortest_delta(phone, heading_deg_);
       const float correction = std::abs(error) > 80.0F ? 0.65F : 0.28F;
       heading_deg_ = normalize(heading_deg_ + error * correction);
@@ -135,6 +144,7 @@ class MotionHeadingFusion {
   bool initialized_ = false;
   bool has_phone_reference_ = false;
   bool has_moving_course_ = false;
+  bool has_absolute_reference_ = false;
   bool stationary_ = false;
   float heading_deg_ = 0.0F;
   float filtered_rate_dps_ = 0.0F;

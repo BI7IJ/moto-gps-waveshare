@@ -1,0 +1,39 @@
+name: iOS companion sideload build
+
+on:
+  push:
+    paths: ['platforms/ios-companion/**', 'shared/ble_protocol/**', 'scripts/ios/**', '.github/workflows/ios-companion-sideload.yml']
+  pull_request:
+    paths: ['platforms/ios-companion/**', 'shared/ble_protocol/**', 'scripts/ios/**', '.github/workflows/ios-companion-sideload.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-companion-sideload-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Prepare Xcode project
+        run: |
+          command -v xcodegen || brew install xcodegen
+          xcodebuild -version
+          xcodegen generate --spec platforms/ios-companion/project.yml
+      - name: Build unsigned IPA for re-signing
+        run: scripts/ios/build_companion_ipa.sh
+      - name: Upload IPA and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: PeripheralDataFlow-unsigned-IPA
+          path: |
+            build/sideload-companion/*.ipa
+            build/sideload-companion/SHA256SUMS.txt
+          if-no-files-found: error

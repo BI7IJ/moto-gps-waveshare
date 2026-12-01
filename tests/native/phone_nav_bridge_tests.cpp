@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -564,6 +565,95 @@ void test_imu_presentation_preserves_40hz_phase_and_stale_course_is_ignored() {
   CHECK(moto::test::phone_nav_bridge_last_heading_deg() == before_stale);
 }
 
+void test_idle_telemetry_anchors_compass_and_feeds_weather() {
+  using moto::ble::TelemetryFlag;
+  const auto has = [](moto::ble::TelemetryFlag flag) {
+    return static_cast<std::uint8_t>(flag);
+  };
+  moto::test::reset_phone_nav_bridge_probe();
+  moto::nav::NavPresenter presenter;
+  PhoneNavBridge bridge(presenter);
+  bridge.on_link_state(true);
+  // The gyro's local zero runs before any phone frame arrives.
+  bridge.on_imu_sample(0.0F, 1);
+
+  // Parked: the phone compass is the only absolute reference.
+  moto::ble::RiderTelemetry parked;
+  parked.point = {36'651'000, 11'700'000};
+  parked.flags = has(TelemetryFlag::TelemetryHasSpeed) |
+                 has(TelemetryFlag::TelemetryHasHeading);
+  parked.heading_cdeg = 4'500;
+  parked.heading_source = moto::ble::HeadingSource::Magnetic;
+  CHECK(bridge.on_message(make_message(parked, 1)) == moto::ble::AckStatus::Ok);
+  pump(bridge);
+  CHECK(moto::test::phone_nav_bridge_last_heading_deg() == 45);
+  CHECK(moto::test::phone_nav_bridge_last_speed_kph() == 0);
+  // No fix flag: the weather page must not be seeded from placeholder
+  // coordinates.
+  CHECK(moto::test::phone_nav_bridge_weather_position_updates() == 0);
+
+  // Rolling: a moving course replaces the parked heading at once and the
+  // position reaches the weather module as WGS-84.
+  moto::ble::RiderTelemetry moving;
+  moving.coordinate_system = moto::ble::CoordinateSystem::Wgs84;
+  moving.point = {36'651'200, 11'701'000};
+  moving.accuracy_dm = 60;
+  moving.speed_deci_kph = 360;
+  moving.heading_cdeg = 9'000;
+  moving.flags = has(TelemetryFlag::TelemetryHasFix) |
+                 has(TelemetryFlag::TelemetryHasSpeed) |
+                 has(TelemetryFlag::TelemetryHasHeading);
+  moving.heading_source = moto::ble::HeadingSource::GnssCourse;
+  CHECK(bridge.on_message(make_message(moving, 2)) == moto::ble::AckStatus::Ok);
+  pump(bridge);
+  CHECK(moto::test::phone_nav_bridge_last_heading_deg() == 90);
+  CHECK(moto::test::phone_nav_bridge_last_speed_kph() == 36);
+  CHECK(moto::test::phone_nav_bridge_weather_position_updates() == 1);
+  double latitude = 0.0;
+  double longitude = 0.0;
+  bool wgs84 = false;
+  moto::test::phone_nav_bridge_last_phone_position(latitude, longitude, wgs84);
+  CHECK(std::abs(latitude - 36.6512) < 1e-6);
+  CHECK(std::abs(longitude - 11.7010) < 1e-6);
+  CHECK(wgs84);
+
+  // A navigation app that is connected but idle keeps sending snapshots
+  // without a destination or fix. They must not blank the live sensor data.
+  moto::ble::NavigationSnapshot idle;
+  idle.display_page = moto::ble::DisplayPage::Compass;
+  CHECK(bridge.on_message(make_message(idle, 3)) == moto::ble::AckStatus::Ok);
+  pump(bridge);
+  CHECK(moto::test::phone_nav_bridge_last_speed_kph() == 36);
+  CHECK(moto::test::phone_nav_bridge_last_heading_deg() == 90);
+
+  // Live guidance owns speed and heading; telemetry steps aside.
+  moto::ble::NavigationSnapshot guiding = idle;
+  guiding.flags = moto::ble::NavigationHasDestination |
+                  moto::ble::NavigationHasFix;
+  guiding.speed_deci_kph = 720;
+  guiding.heading_cdeg = 18'000;
+  CHECK(bridge.on_message(make_message(guiding, 4)) == moto::ble::AckStatus::Ok);
+  pump(bridge);
+  CHECK(moto::test::phone_nav_bridge_last_speed_kph() == 72);
+  CHECK(bridge.on_message(make_message(moving, 5)) == moto::ble::AckStatus::Ok);
+  pump(bridge);
+  CHECK(moto::test::phone_nav_bridge_last_speed_kph() == 72);
+
+  // Both streams go quiet: after the telemetry timeout the compass must stop
+  // showing the last speed instead of presenting it as live.
+  const auto now_ms = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+  bridge.update_demo(now_ms + 6'000);
+  pump(bridge);
+  CHECK(moto::test::phone_nav_bridge_last_speed_kph() == 0);
+
+  // Dropping the link forgets the stream entirely.
+  bridge.on_link_state(false);
+  CHECK(moto::test::phone_nav_bridge_weather_position_updates() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -576,6 +666,7 @@ int main() {
   test_ios_demo_token_attaches_context_and_live_route_clears_it();
   test_map_scene_atomically_replaces_roads_and_buildings_at_capacity();
   test_imu_presentation_preserves_40hz_phase_and_stale_course_is_ignored();
+  test_idle_telemetry_anchors_compass_and_feeds_weather();
 
   if (failures != 0) {
     std::cerr << failures << " phone navigation bridge checks failed\n";

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -286,6 +287,21 @@ std::uint64_t monotonic_ms() {
 bool has_flag(std::uint16_t flags, moto::ble::NavigationFlag flag) {
   return (flags & static_cast<std::uint16_t>(flag)) != 0U;
 }
+
+bool has_flag(std::uint8_t flags, moto::ble::TelemetryFlag flag) {
+  return (flags & static_cast<std::uint8_t>(flag)) != 0U;
+}
+
+// The phone sensor app sends about once a second. Without a frame for this
+// long the phone is gone or suspended, and the compass must stop showing the
+// last speed as if it were live.
+constexpr std::uint64_t kTelemetryStaleMs = 5'000;
+// Navigation snapshots arrive at 5 Hz while guidance runs. A destination
+// flag older than this no longer owns speed and heading.
+constexpr std::uint64_t kGuidanceFreshMs = 3'000;
+// One serial line per telemetry frame is too chatty for a ride log; print the
+// first frame and then one line every few seconds.
+constexpr std::uint64_t kTelemetryLogIntervalMs = 10'000;
 }  // namespace
 
 PhoneNavBridge::PhoneNavBridge(moto::nav::NavPresenter& presenter)
@@ -373,6 +389,12 @@ void PhoneNavBridge::on_link_state(bool active) {
       clear_map_context(phone_snapshot);
       heading_fusion_.reset();
       last_motion_present_ms_ = 0;
+      last_telemetry_ms_ = 0;
+      last_telemetry_log_ms_ = 0;
+      telemetry_speed_mps_ = 0.0F;
+      telemetry_accuracy_m_ = 0.0F;
+      telemetry_has_fix_ = false;
+      nav_frame_has_destination_ = false;
       music_page_enabled_ = false;
       media_state_ = {};
       media_state_.source_name = "iPhone";
@@ -505,20 +527,42 @@ void PhoneNavBridge::fill_demo_snapshot(moto::nav::NavSnapshot& output,
 }
 
 void PhoneNavBridge::update_demo(std::uint64_t now_ms) {
+  bool should_present = false;
   {
     const std::lock_guard<std::mutex> lock(state_mutex_);
+    // Expire the idle sensor stream exactly once so the compass page does not
+    // keep a parked speed on screen after the phone stopped sending.
+    if (last_telemetry_ms_ != 0 &&
+        now_ms - last_telemetry_ms_ >= kTelemetryStaleMs) {
+      last_telemetry_ms_ = 0;
+      last_telemetry_log_ms_ = 0;
+      telemetry_speed_mps_ = 0.0F;
+      telemetry_has_fix_ = false;
+      if (!demo_active_ && !guidance_live_locked(now_ms)) {
+        snapshot_.speed_mps = 0.0F;
+        snapshot_.has_usable_fix = false;
+        snapshot_.gnss_stale = true;
+        should_present = true;
+      }
+      ESP_LOGI(kTag, "telemetry stale: no sensor frame for %lu ms",
+               static_cast<unsigned long>(kTelemetryStaleMs));
+    }
     // The demo is opt-in only. A connected phone that has not started
     // navigating used to be replaced by a simulated ride after 8 s, and the
     // screen had no toggle to leave it. Keep the compass page honest: without
     // a real navigation frame it shows its waiting state until the rider
     // starts guidance. demo_active_ is now set only by an explicit caller.
-    if (!demo_active_) return;
-    const std::uint64_t elapsed_ms = now_ms >= demo_started_ms_
-                                         ? now_ms - demo_started_ms_
-                                         : 0;
-    fill_demo_snapshot(snapshot_, elapsed_ms);
+    if (demo_active_) {
+      const std::uint64_t elapsed_ms = now_ms >= demo_started_ms_
+                                           ? now_ms - demo_started_ms_
+                                           : 0;
+      fill_demo_snapshot(snapshot_, elapsed_ms);
+      should_present = true;
+    }
   }
-  present_navigation();
+  if (should_present) {
+    present_navigation();
+  }
 }
 
 void PhoneNavBridge::set_demo_active(bool active) {
@@ -618,6 +662,8 @@ moto::ble::AckStatus PhoneNavBridge::on_message(
           consume_altitude(value);
         } else if constexpr (std::is_same_v<T, moto::ble::LocationFix>) {
           consume_location(value);
+        } else if constexpr (std::is_same_v<T, moto::ble::RiderTelemetry>) {
+          consume_telemetry(value);
         } else if constexpr (std::is_same_v<T, moto::ble::Ack>) {
           ESP_LOGD(kTag, "phone ack sequence=%u command=%u status=%u",
                    value.acknowledged_sequence, value.command_id,
@@ -663,6 +709,10 @@ void PhoneNavBridge::consume_navigation(
     // Successive frames keep pushing the watchdog forward, so a live session
     // that stalls mid-ride also falls back instead of freezing at stale data.
     last_nav_frame_ms_ = monotonic_ms();
+    const std::uint64_t now_ms = last_nav_frame_ms_;
+    const bool guidance_active = has_flag(
+        input.flags, moto::ble::NavigationHasDestination);
+    nav_frame_has_destination_ = guidance_active;
     auto& phone_snapshot = phone_snapshot_locked();
     // Receiving a valid navigation snapshot proves that the two-phase
     // protocol session is usable even if a reordered Ready frame was not
@@ -705,6 +755,15 @@ void PhoneNavBridge::consume_navigation(
                                      : phone_heading_deg;
     phone_snapshot.horizontal_accuracy_m =
         static_cast<float>(input.accuracy_dm) / 10.0F;
+    if (!guidance_active && last_telemetry_ms_ != 0 &&
+        now_ms - last_telemetry_ms_ < kTelemetryStaleMs) {
+      // The navigation app is connected but idle (its snapshots carry no
+      // destination) while the sensor app streams live data. Between sensor
+      // frames the idle snapshot would otherwise blank speed and fix at 5 Hz.
+      phone_snapshot.speed_mps = telemetry_speed_mps_;
+      phone_snapshot.has_usable_fix = telemetry_has_fix_;
+      phone_snapshot.horizontal_accuracy_m = telemetry_accuracy_m_;
+    }
     phone_snapshot.cross_track_distance_m =
         static_cast<float>(input.cross_track_dm) / 10.0F;
     phone_snapshot.speed_limit_kph = input.speed_limit_kph;
@@ -882,6 +941,93 @@ void PhoneNavBridge::consume_location(const moto::ble::LocationFix& input) {
   wifi_weather_set_phone_position(
       latitude, longitude,
       input.coordinate_system == moto::ble::CoordinateSystem::Wgs84);
+}
+
+bool PhoneNavBridge::guidance_live_locked(
+    std::uint64_t now_ms) const noexcept {
+  return nav_frame_has_destination_ && last_nav_frame_ms_ != 0 &&
+         now_ms - last_nav_frame_ms_ < kGuidanceFreshMs;
+}
+
+void PhoneNavBridge::consume_telemetry(
+    const moto::ble::RiderTelemetry& input) {
+  using moto::ble::TelemetryFlag;
+  const bool wgs84 =
+      input.coordinate_system == moto::ble::CoordinateSystem::Wgs84;
+  const bool has_fix = has_flag(input.flags, TelemetryFlag::TelemetryHasFix);
+  const bool has_speed = has_flag(input.flags, TelemetryFlag::TelemetryHasSpeed);
+  const bool has_heading =
+      has_flag(input.flags, TelemetryFlag::TelemetryHasHeading);
+  const bool magnetic =
+      input.heading_source == moto::ble::HeadingSource::Magnetic;
+  const float speed_mps =
+      has_speed ? static_cast<float>(input.speed_deci_kph) / 36.0F : 0.0F;
+  const float heading_deg =
+      has_heading ? static_cast<float>(input.heading_cdeg) / 100.0F : 0.0F;
+  const float accuracy_m =
+      static_cast<float>(input.accuracy_dm) / 10.0F;
+  const std::uint64_t now_ms = monotonic_ms();
+
+  if (has_fix) {
+    const double latitude =
+        static_cast<double>(input.point.latitude_e6) / 1'000'000.0;
+    const double longitude =
+        static_cast<double>(input.point.longitude_e6) / 1'000'000.0;
+    wifi_weather_set_phone_position(latitude, longitude, wgs84);
+  }
+
+  bool should_present = false;
+  bool should_log = false;
+  float display_heading_deg = heading_deg;
+  {
+    const std::lock_guard<std::mutex> lock(state_mutex_);
+    last_telemetry_ms_ = now_ms;
+    telemetry_speed_mps_ = speed_mps;
+    telemetry_accuracy_m_ = accuracy_m;
+    telemetry_has_fix_ = has_fix;
+    should_log = last_telemetry_log_ms_ == 0 ||
+                 now_ms - last_telemetry_log_ms_ >= kTelemetryLogIntervalMs;
+    if (should_log) {
+      last_telemetry_log_ms_ = now_ms;
+    }
+    // The demo fixture and live guidance each own the whole snapshot.
+    if (demo_active_ || guidance_live_locked(now_ms)) {
+      return;
+    }
+    // Speed is NaN when the phone has none, so the fusion keeps its parked /
+    // moving state instead of being told the bike stopped.
+    const float fusion_speed = has_speed
+                                   ? speed_mps
+                                   : std::numeric_limits<float>::quiet_NaN();
+    heading_fusion_.anchor(heading_deg, fusion_speed, has_heading, magnetic);
+    snapshot_.speed_mps = speed_mps;
+    snapshot_.has_usable_fix = has_fix;
+    snapshot_.gnss_stale = false;
+    snapshot_.horizontal_accuracy_m = accuracy_m;
+    snapshot_.heading_deg = heading_fusion_.initialized()
+                                ? heading_fusion_.heading_deg()
+                                : heading_deg;
+    display_heading_deg = snapshot_.heading_deg;
+    snapshot_.now_ms = now_ms;
+    snapshot_.last_fix_ms = has_fix ? now_ms : 0;
+    should_present = true;
+  }
+  if (should_log) {
+    ESP_LOGI(kTag,
+             "telemetry: %s %.5f,%.5f fix=%d acc=%.0fm speed=%.1fkph "
+             "heading=%.1f %s(%udeg)",
+             wgs84 ? "WGS-84" : "GCJ-02",
+             static_cast<double>(input.point.latitude_e6) / 1'000'000.0,
+             static_cast<double>(input.point.longitude_e6) / 1'000'000.0,
+             has_fix ? 1 : 0, static_cast<double>(accuracy_m),
+             static_cast<double>(speed_mps) * 3.6,
+             static_cast<double>(display_heading_deg),
+             magnetic ? "magnetic" : "course",
+             static_cast<unsigned>(input.heading_accuracy_deg));
+  }
+  if (should_present) {
+    present_navigation();
+  }
 }
 
 moto::ble::AckStatus PhoneNavBridge::consume_map_scene(
