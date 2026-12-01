@@ -47,7 +47,10 @@
 ## 2. 数据来源
 
 - **定位优先级**：
-  1. **手机 GPS（首选）**：手机 App 通过 BLE 推送 `MapScene.view_origin` 或 `RouteGeometry` 起点（GCJ-02），`phone_nav_bridge` 调用 `wifi_weather_set_phone_position()` 缓存坐标（TTL 10 分钟，手机断连即清除）。`resolve_location()` 用该坐标请求天气，并用高德 `v3/geocode/regeo` 取中文城市名。设备本身无 GNSS，这是唯一能反映骑行者真实位置的数据源——热点出口 IP 常常落在运营商网关城市（手机上在岳阳，出口却在郴州）。城市名反查失败不影响天气请求，只是保留上一次城市名。
+  1. **手机 GPS（首选）**，两条来源，都经 `phone_nav_bridge` 调用 `wifi_weather_set_phone_position()` 缓存坐标（TTL 10 分钟，手机断连即清除）：
+     - **空闲时**：手机 App 连上设备且未在导航时，每 5 分钟通过 BLE `LocationFix`（0x16）推送一次 WGS-84 粗定位（公里级精度），由 `consume_location()` 接收。**需要 iOS App 为含该消息的版本（2026-12-01 之后的源码构建）；预编译 IPA v0.3.1 不发此消息。**
+     - **导航时**：`MapScene.view_origin` 或 `RouteGeometry` 起点（GCJ-02）。
+     `resolve_location()` 用该坐标请求天气（WGS-84；GCJ-02 来源直接近似使用），并用高德 `v3/geocode/regeo` 取中文城市名（WGS-84 来源先经 `shared/coordinates` 转 GCJ-02）。设备本身无 GNSS，这是唯一能反映骑行者真实位置的数据源——热点出口 IP 常常落在运营商网关城市（手机上在岳阳，出口却在郴州）。城市名反查失败不影响天气请求，只是保留上一次城市名。
   2. **高德 IP**：无手机坐标时 `https://restapi.amap.com/v3/ip` —— 拿城市名和 `rectangle`（经纬度矩形，取中心点）
   3. **兜底**：`http://ip-api.com/json/?lang=zh-CN&fields=status,country,regionName,city,lat,lon` —— 高德在手机热点出口下会返回 `status=1, info=OK` 但 `province/city/adcode/rectangle` 全是空数组，此时 `resolve_location_fallback()` 改用该接口取中文城市名和数值经纬度。高德请求失败、响应非法、或有城市名但无有效坐标时同样走兜底。免费接口仅 HTTP，且必须带 User-Agent（`moto-gps/1.0`）
 - **天气**：open-meteo `https://api.open-meteo.com/v1/forecast` —— 免费、无需 key

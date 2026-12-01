@@ -26,6 +26,7 @@ final class AppModel: ObservableObject {
     private let bluetooth = ESP32BLECentral()
     private let liveLocation = CoreLocationNavigationSource()
     private let searchLocation = SearchLocationBiasSource()
+    private let deviceLocation = DeviceLocationReporter()
     private var liveRouteProvider: AmapGatewayRouteProvider
     private var placeProvider: AmapGatewayPlaceProvider
     private let mediaController = AppleMusicRemoteController()
@@ -53,6 +54,15 @@ final class AppModel: ObservableObject {
 
         bluetooth.onSnapshotChange = { [weak self] snapshot in
             self?.device = snapshot
+            self?.syncDeviceLocationReporting()
+        }
+
+        deviceLocation.onFix = { [weak self] latitude, longitude, accuracy in
+            self?.bluetooth.sendLocationFix(
+                latitudeDeg: latitude,
+                longitudeDeg: longitude,
+                accuracyM: accuracy
+            )
         }
         bluetooth.onDeviceCommand = { [weak self] command in
             guard let self else { return .failed }
@@ -148,6 +158,16 @@ final class AppModel: ObservableObject {
             return device.negotiatedProtocol == "V1"
         }
         return false
+    }
+
+    /// Idle GNSS reporting feeds the device's weather page. It runs only while
+    /// the display is connected and no route is active: during navigation the
+    /// route's own map scene already carries the rider's position.
+    private func syncDeviceLocationReporting() {
+        deviceLocation.setRunning(
+            deviceReady && navigation.stateName != "navigating"
+                && navigation.stateName != "arrived"
+        )
     }
 
     /// Navigation can start before BLE is ready. The central retains the newest
@@ -433,6 +453,7 @@ final class AppModel: ObservableObject {
             if snapshot.stateName == "navigating" || snapshot.stateName == "arrived" {
                 self?.navigationFailure = nil
             }
+            self?.syncDeviceLocationReporting()
             self?.bluetooth.sendNavigationSnapshot(snapshot)
             if snapshot.hasRouteView {
                 self?.surroundingMap.update(

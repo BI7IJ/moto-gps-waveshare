@@ -65,6 +65,9 @@ class PhoneNavBridge {
   void consume_traffic(const moto::ble::TrafficDeviation& input);
   void consume_media(const moto::ble::MediaState& input);
   void consume_altitude(const moto::ble::AltitudeState& input);
+  // Idle phone GNSS fix (no route active). Feeds the weather page only; the
+  // navigation snapshot keeps reporting that no route is running.
+  void consume_location(const moto::ble::LocationFix& input);
   moto::ble::AckStatus consume_map_scene(const moto::ble::MapScene& input);
   // Requires state_mutex_. This helper never calls LVGL or the BLE sender.
   void apply_geometry_locked(moto::nav::NavSnapshot& target);

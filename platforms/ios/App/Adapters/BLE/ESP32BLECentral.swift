@@ -335,6 +335,22 @@ final class ESP32BLECentral: NSObject {
         }
     }
 
+    /// Idle WGS-84 fix for the device's weather page. DeviceLocationReporter
+    /// throttles fixes to a few minutes, so a dropped frame is replaced by the
+    /// next one; there is no pending-state retention here.
+    func sendLocationFix(latitudeDeg: Double, longitudeDeg: Double, accuracyM: Double) {
+        guard protocolReady, let codec else { return }
+        let input = MotoBLELocationInput()
+        input.latitudeE6 = Int32((latitudeDeg * 1_000_000).rounded())
+        input.longitudeE6 = Int32((longitudeDeg * 1_000_000).rounded())
+        input.accuracyDm = UInt16(min(Double(UInt16.max), max(0, (accuracyM * 10).rounded())))
+        do {
+            _ = try send(codec.encodeLocationFix(input))
+        } catch {
+            recoverFromTransportError(error.localizedDescription)
+        }
+    }
+
     /// Map scenes are sparse, low-frequency replacements.  Retain only the
     /// newest local window while disconnected or while a prior write drains.
     func sendMapScene(_ scene: OfflineMapSceneWindow) {

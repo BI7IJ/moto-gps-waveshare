@@ -92,6 +92,7 @@ cd /d/esp/projects/moto-gps/tools
 | 16:06 | BOOT 翻页栈溢出修复：`moto_boot` 栈 2048→12288 B（PSRAM）；短按回调继承完整导航投影调用链，2 KiB 溢出导致操作即重启 | 3,212,544 B；4 次短按（120–180 ms）全部识别，无栈溢出、无 `Rebooting` |
 | 16:20 | 翻页被拉回修复：`fill_demo_snapshot()` 不再写死 `display_page=Navigation`，保留 `page_changed()` 写入的用户选页；demo 只供速度与航向，不夺页面控制权 | 3,212,560 B；BOOT 与滑动翻页均正常并保持，老板现场验收通过 |
 | 16:44 | demo 改为手动开启：`update_demo()` 不再因 8 s 无帧自动进入演示模式，罗盘页无真实帧时保持等待态（屏幕上原本没有退出入口，自动进入后退不出来）；天气页定位改为手机 GPS 优先——BLE 的 `MapScene.view_origin`/`RouteGeometry` 起点注入天气模块，10 分钟 TTL，断连即清除，高德 regeo 取城市名，无坐标才回退 IP 定位 | 3,213,600 B；手机连上 6.3 s 至 40 s 全程无 `using demo fallback`，无栈溢出与重启；天气页城市显示待老板开导航后现场确认 |
+| 17:40 | 空闲 GPS 上报：BLE 协议新增 `LocationFix`（0x16，WGS-84 + 精度）；iOS 端 `DeviceLocationReporter` 在设备已连接且未导航时每 5 分钟报一次粗定位；设备 `consume_location()` 注入天气模块，逆地理编码前经 `shared/coordinates` 转 GCJ-02（该库首次链接进固件） | 3,216,864 B；刷机后 BLE 握手/心跳正常（旧 App 不发该消息，向后兼容），无崩溃。**端到端需重新构建 iOS App**；预编译 IPA v0.3.1 不发 `LocationFix`，未重建前天气页仍回退 IP 定位 |
 
 对应源码：`platforms/esp32/main/app_main.cpp`、`board_port_waveshare_1_75c.cpp`、`board_port.h`、`phone_nav_bridge.cpp/.h`、`wifi_weather.cpp/.h`、`shared/nav_ui/src/moto_nav_ui.cpp`、`shared/nav_ui/include/moto_nav_ui.h`。
 验证日志：`D:\工作AGENT\2026-12-01-11-38-57\.embeddedskills\logs\serial\boot-key-2026-12-01.log`、`weather-fallback-2026-12-01.log`、`nav-frame-fallback-2026-12-01.log`、`operational-restart-raw-2026-12-01.log`、`boot-stack-fix-2026-12-01.log`、`page-turn-fix-raw-2026-12-01.log`、`demo-optin-phone-position-2026-12-01.log`。

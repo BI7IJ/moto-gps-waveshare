@@ -117,6 +117,7 @@ enum class MessageType : std::uint8_t {
   MediaState = 0x13,
   MapScene = 0x14,
   AltitudeState = 0x15,
+  LocationFix = 0x16,
   DeviceCommand = 0x20,
 };
 
@@ -551,6 +552,19 @@ struct AltitudeState {
 constexpr std::int16_t kAltitudeMinM = -1200;
 constexpr std::int16_t kAltitudeMaxM = 9000;
 
+// Phone GNSS fix sent while the device is connected but no route is active.
+// The weather page uses it to resolve the rider's city from the phone's own
+// position instead of the hotspot's carrier IP. Accuracy is decimetres and 0
+// means unknown. Sent at most every few minutes, so the device must keep the
+// last fix and let it expire on its own.
+struct LocationFix {
+  CoordinateSystem coordinate_system = CoordinateSystem::Wgs84;
+  GeoPointE6 point;
+  std::uint16_t accuracy_dm = 0;
+
+  bool operator==(const LocationFix& rhs) const noexcept;
+};
+
 enum class DeviceCommandKind : std::uint8_t {
   PageSelected = 0,
   Tap = 1,
@@ -587,6 +601,7 @@ using Message = std::variant<ConnectionStatus,
                              MediaState,
                              MapScene,
                              AltitudeState,
+                             LocationFix,
                              DeviceCommand>;
 
 using MessageResult = Result<Message>;

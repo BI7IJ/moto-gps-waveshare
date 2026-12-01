@@ -23,6 +23,7 @@
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "moto_coordinates.hpp"
 #include "moto_nav_ui.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -147,12 +148,15 @@ char g_adcode[16] = "";
 double g_latitude = 0.0;
 double g_longitude = 0.0;
 bool g_have_coordinates = false;
-// Phone-sourced fix (GCJ-02) from the BLE bridge. The screen has no GNSS and
-// hotspot egress IP resolves to the carrier's city, which is often far from
-// the rider. A fresh phone fix is preferred; once it ages out or the phone
-// disconnects, resolve_location() falls back to the IP endpoints.
+// Phone-sourced fix from the BLE bridge. The screen has no GNSS and hotspot
+// egress IP resolves to the carrier's city, which is often far from the
+// rider. A fresh phone fix is preferred; once it ages out or the phone
+// disconnects, resolve_location() falls back to the IP endpoints. The fix
+// arrives either as a WGS-84 LocationFix (idle, every few minutes) or as the
+// GCJ-02 origin of a MapScene/RouteGeometry while a route is active.
 std::atomic<double> g_phone_latitude{0.0};
 std::atomic<double> g_phone_longitude{0.0};
+std::atomic<bool> g_phone_wgs84{false};
 std::atomic<int64_t> g_phone_fix_us{0};
 // Navigation frames arrive roughly once per second while the phone is actively
 // navigating. Ten minutes tolerates a long traffic stop; beyond that the last
@@ -408,9 +412,10 @@ bool resolve_location_fallback() {
 bool resolve_location() {
   // A fresh phone fix wins over any IP lookup. The hotspot's public IP belongs
   // to the carrier's NAT gateway (observed: a phone in Yueyang resolved to
-  // Chenzhou); only the phone's own GNSS knows where the rider is. GCJ-02 is
-  // close enough for a city-level open-meteo forecast, and the AMap reverse
-  // geocode below gives the display a matching Chinese city name.
+  // Chenzhou); only the phone's own GNSS knows where the rider is. The
+  // forecast is requested in WGS-84 (a GCJ-02 scene origin is close enough
+  // for a city-level forecast), while the AMap reverse geocode below needs
+  // GCJ-02, so a WGS-84 fix is converted for the label request only.
   const int64_t fix_us = g_phone_fix_us.load(std::memory_order_acquire);
   if (fix_us != 0 && now_us() - fix_us < kPhoneFixTtlUs) {
     const double lat = g_phone_latitude.load(std::memory_order_acquire);
@@ -420,6 +425,16 @@ bool resolve_location() {
       g_longitude = lon;
       g_have_coordinates = true;
       std::snprintf(g_adcode, sizeof(g_adcode), "%s", "");
+      double regeo_lat = lat;
+      double regeo_lon = lon;
+      if (g_phone_wgs84.load(std::memory_order_acquire)) {
+        const auto gcj = moto::coordinates::wgs84_to_gcj02(
+            {lon, lat});
+        if (gcj.ok()) {
+          regeo_lat = gcj.coordinate.latitude_deg;
+          regeo_lon = gcj.coordinate.longitude_deg;
+        }
+      }
       // Reverse geocode for the label only. A failure here is harmless: the
       // previous city name stays visible and the forecast still uses the fix.
       if (CONFIG_MOTO_AMAP_KEY[0] != '\0') {
@@ -427,7 +442,7 @@ bool resolve_location() {
         std::snprintf(regeo_url, sizeof(regeo_url),
                       "https://restapi.amap.com/v3/geocode/regeo"
                       "?key=%s&location=%.6f,%.6f&output=json",
-                      CONFIG_MOTO_AMAP_KEY, lon, lat);
+                      CONFIG_MOTO_AMAP_KEY, regeo_lon, regeo_lat);
         if (http_get(regeo_url)) {
           cJSON *root = cJSON_Parse(g_body);
           if (root != nullptr) {
@@ -1495,7 +1510,8 @@ void weather_task(void *) {
 } // namespace
 
 extern "C" void wifi_weather_set_phone_position(double latitude,
-                                                 double longitude) {
+                                                 double longitude,
+                                                 bool wgs84) {
   if (!(latitude > -90.0 && latitude < 90.0 && longitude > -180.0 &&
         longitude < 180.0)) {
     ESP_LOGW(kTag, "phone position rejected: %.4f,%.4f", latitude, longitude);
@@ -1503,10 +1519,12 @@ extern "C" void wifi_weather_set_phone_position(double latitude,
   }
   g_phone_latitude.store(latitude, std::memory_order_release);
   g_phone_longitude.store(longitude, std::memory_order_release);
+  g_phone_wgs84.store(wgs84, std::memory_order_release);
   g_phone_fix_us.store(now_us(), std::memory_order_release);
   // Bring the next forecast forward instead of waiting for the poll timer.
   g_next_refresh_us = 0;
-  ESP_LOGI(kTag, "phone position cached: %.4f,%.4f", latitude, longitude);
+  ESP_LOGI(kTag, "phone position cached: %.4f,%.4f (%s)", latitude, longitude,
+           wgs84 ? "WGS-84" : "GCJ-02");
 }
 
 extern "C" void wifi_weather_clear_phone_position(void) {

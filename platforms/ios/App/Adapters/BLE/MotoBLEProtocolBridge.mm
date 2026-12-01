@@ -173,6 +173,15 @@ moto::ble::AltitudeState AltitudeFromInput(MotoBLEAltitudeInput *input) {
   return state;
 }
 
+moto::ble::LocationFix LocationFromInput(MotoBLELocationInput *input) {
+  moto::ble::LocationFix fix;
+  fix.coordinate_system = moto::ble::CoordinateSystem::Wgs84;
+  fix.point.latitude_e6 = input.latitudeE6;
+  fix.point.longitude_e6 = input.longitudeE6;
+  fix.accuracy_dm = input.accuracyDm;
+  return fix;
+}
+
 moto::ble::MapRoadClass MapRoadClassFromName(NSString *name) {
   if ([name isEqualToString:@"motorway"]) return moto::ble::MapRoadClass::Motorway;
   if ([name isEqualToString:@"primary"]) return moto::ble::MapRoadClass::Primary;
@@ -521,6 +530,14 @@ moto::ble::ConnectionStatus PhoneConnectionStatus(
   auto *storage = static_cast<CodecStorage *>(_storage);
   return EncodeMessage(storage,
                        moto::ble::Message{AltitudeFromInput(input)},
+                       0, error);
+}
+
+- (NSArray<NSData *> *)encodeLocationFix:(MotoBLELocationInput *)input
+                                   error:(NSError **)error {
+  auto *storage = static_cast<CodecStorage *>(_storage);
+  return EncodeMessage(storage,
+                       moto::ble::Message{LocationFromInput(input)},
                        0, error);
 }
 

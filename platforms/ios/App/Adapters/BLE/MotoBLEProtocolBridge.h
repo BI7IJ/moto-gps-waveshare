@@ -60,6 +60,14 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) uint16_t descentM;
 @end
 
+/// Phone-side idle GNSS fix in WGS-84. Sent while the device is connected but
+/// no route is active so the weather page can resolve the rider's city.
+@interface MotoBLELocationInput : NSObject
+@property(nonatomic) int32_t latitudeE6;
+@property(nonatomic) int32_t longitudeE6;
+@property(nonatomic) uint16_t accuracyDm;
+@end
+
 @interface MotoBLEMapPointInput : NSObject
 @property(nonatomic) int32_t latitudeE6;
 @property(nonatomic) int32_t longitudeE6;
@@ -172,6 +180,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (nullable NSArray<NSData *> *)encodeAltitudeState:(MotoBLEAltitudeInput *)state
                                               error:(NSError **)error;
+
+- (nullable NSArray<NSData *> *)encodeLocationFix:(MotoBLELocationInput *)fix
+                                             error:(NSError **)error;
 
 - (nullable NSArray<NSData *> *)encodeMapScene:(MotoBLEMapSceneInput *)scene
                                           error:(NSError **)error;

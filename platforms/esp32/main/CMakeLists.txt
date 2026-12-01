@@ -10,6 +10,8 @@ set(MOTO_SHARED_NAV_PRESENTER_SOURCE
     "${MOTO_REPOSITORY_ROOT}/shared/nav_presenter/src/moto_nav_presenter.cpp")
 set(MOTO_SHARED_BLE_PROTOCOL_SOURCE
     "${MOTO_REPOSITORY_ROOT}/shared/ble_protocol/src/ble_protocol.cpp")
+set(MOTO_SHARED_COORDINATES_SOURCE
+    "${MOTO_REPOSITORY_ROOT}/shared/coordinates/coordinates.cpp")
 
 # The shared UI source is compiled directly into this ESP-IDF component. Do not
 # copy it into platforms/esp32: Web and firmware must execute the same code.
@@ -22,6 +24,7 @@ idf_component_register(
         "phone_nav_bridge.cpp"
         "wifi_weather.cpp"
         "${MOTO_SHARED_BLE_PROTOCOL_SOURCE}"
+        "${MOTO_SHARED_COORDINATES_SOURCE}"
         "${MOTO_SHARED_NAV_PRESENTER_SOURCE}"
         "${MOTO_SHARED_UI_FONTS}"
         "${MOTO_SHARED_UI_SOURCE}"
@@ -29,6 +32,7 @@ idf_component_register(
         "."
         "${MOTO_REPOSITORY_ROOT}/shared"
         "${MOTO_REPOSITORY_ROOT}/shared/ble_protocol/include"
+        "${MOTO_REPOSITORY_ROOT}/shared/coordinates/include"
         "${MOTO_REPOSITORY_ROOT}/shared/nav_presenter/include"
         "${MOTO_SHARED_UI_INCLUDE}"
     REQUIRES

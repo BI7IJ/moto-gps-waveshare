@@ -485,6 +485,13 @@ Error validate(const AltitudeState& value) {
   return Error::None;
 }
 
+Error validate(const LocationFix& value) {
+  if (!valid_coordinate_system(value.coordinate_system)) {
+    return Error::InvalidEnum;
+  }
+  return valid_geo_point(value.point) ? Error::None : Error::OutOfRange;
+}
+
 Error validate(const DeviceCommand& value) {
   if (!valid_command_kind(value.kind) || !valid_display_page(value.page)) {
     return Error::InvalidEnum;
@@ -623,6 +630,11 @@ BytesResult encode_payload(const T& value) {
     writer.u16(static_cast<std::uint16_t>(value.altitude_m));
     writer.u16(value.ascent_m);
     writer.u16(value.descent_m);
+  } else if constexpr (std::is_same_v<T, LocationFix>) {
+    writer.u8(static_cast<std::uint8_t>(value.coordinate_system));
+    writer.s32(value.point.latitude_e6);
+    writer.s32(value.point.longitude_e6);
+    writer.u16(value.accuracy_dm);
   } else if constexpr (std::is_same_v<T, DeviceCommand>) {
     writer.u8(static_cast<std::uint8_t>(value.kind));
     writer.u16(value.command_id);
@@ -1469,6 +1481,11 @@ bool AltitudeState::operator==(const AltitudeState& rhs) const noexcept {
          std::tie(rhs.flags, rhs.altitude_m, rhs.ascent_m, rhs.descent_m);
 }
 
+bool LocationFix::operator==(const LocationFix& rhs) const noexcept {
+  return std::tie(coordinate_system, point, accuracy_dm) ==
+         std::tie(rhs.coordinate_system, rhs.point, rhs.accuracy_dm);
+}
+
 bool DeviceCommand::operator==(const DeviceCommand& rhs) const noexcept {
   return std::tie(kind, command_id, page, x, y, event_time_ms) ==
          std::tie(rhs.kind, rhs.command_id, rhs.page, rhs.x, rhs.y,
@@ -1483,6 +1500,19 @@ MessageResult decode_altitude_state(ByteView payload) {
     value.altitude_m = static_cast<std::int16_t>(reader.u16());
     value.ascent_m = reader.u16();
     value.descent_m = reader.u16();
+    reader.require_end();
+  }
+  return decoded_result(std::move(value), reader);
+}
+
+MessageResult decode_location_fix(ByteView payload) {
+  Reader reader(payload);
+  LocationFix value;
+  if (begin_payload(reader)) {
+    value.coordinate_system =
+        static_cast<CoordinateSystem>(reader.u8());
+    value.point = {reader.s32(), reader.s32()};
+    value.accuracy_dm = reader.u16();
     reader.require_end();
   }
   return decoded_result(std::move(value), reader);
@@ -1510,6 +1540,8 @@ MessageType message_type(const Message& message) noexcept {
           return MessageType::MapScene;
         } else if constexpr (std::is_same_v<T, AltitudeState>) {
           return MessageType::AltitudeState;
+        } else if constexpr (std::is_same_v<T, LocationFix>) {
+          return MessageType::LocationFix;
         } else {
           return MessageType::DeviceCommand;
         }
@@ -1537,6 +1569,7 @@ MessageResult decode_message(MessageType type, ByteView payload) {
     case MessageType::MediaState: return decode_media_state(payload);
     case MessageType::MapScene: return decode_map_scene(payload);
     case MessageType::AltitudeState: return decode_altitude_state(payload);
+    case MessageType::LocationFix: return decode_location_fix(payload);
     case MessageType::DeviceCommand:
       return decode_device_command(payload);
   }

@@ -616,6 +616,8 @@ moto::ble::AckStatus PhoneNavBridge::on_message(
           return consume_map_scene(value);
         } else if constexpr (std::is_same_v<T, moto::ble::AltitudeState>) {
           consume_altitude(value);
+        } else if constexpr (std::is_same_v<T, moto::ble::LocationFix>) {
+          consume_location(value);
         } else if constexpr (std::is_same_v<T, moto::ble::Ack>) {
           ESP_LOGD(kTag, "phone ack sequence=%u command=%u status=%u",
                    value.acknowledged_sequence, value.command_id,
@@ -785,7 +787,7 @@ moto::ble::AckStatus PhoneNavBridge::consume_geometry(
       // Seed the weather position from its rider-centred origin so the first
       // forecast is for the ride rather than the hotspot gateway city.
       wifi_weather_set_phone_position(geometry_.origin.latitude_deg,
-                                      geometry_.origin.longitude_deg);
+                                      geometry_.origin.longitude_deg, false);
     }
 
     if (!geometry_.active || input.route_token != geometry_.route_token ||
@@ -866,6 +868,22 @@ void PhoneNavBridge::consume_media(const moto::ble::MediaState& input) {
   request_render(RenderMedia);
 }
 
+void PhoneNavBridge::consume_location(const moto::ble::LocationFix& input) {
+  const double latitude =
+      static_cast<double>(input.point.latitude_e6) / 1'000'000.0;
+  const double longitude =
+      static_cast<double>(input.point.longitude_e6) / 1'000'000.0;
+  ESP_LOGI(kTag, "location fix: %.5f,%.5f %s accuracy %u m",
+           latitude, longitude,
+           input.coordinate_system == moto::ble::CoordinateSystem::Wgs84
+               ? "WGS-84"
+               : "GCJ-02",
+           static_cast<unsigned>(input.accuracy_dm / 10U));
+  wifi_weather_set_phone_position(
+      latitude, longitude,
+      input.coordinate_system == moto::ble::CoordinateSystem::Wgs84);
+}
+
 moto::ble::AckStatus PhoneNavBridge::consume_map_scene(
     const moto::ble::MapScene& input) {
   // The round screen has no GNSS, so a MapScene's rider-centred view origin is
@@ -877,7 +895,7 @@ moto::ble::AckStatus PhoneNavBridge::consume_map_scene(
       static_cast<double>(input.view_origin.longitude_e6) / 1'000'000.0;
   if (scene_latitude > -90.0 && scene_latitude < 90.0 &&
       scene_longitude > -180.0 && scene_longitude < 180.0) {
-    wifi_weather_set_phone_position(scene_latitude, scene_longitude);
+    wifi_weather_set_phone_position(scene_latitude, scene_longitude, false);
   }
 
   std::size_t road_point_count = 0;

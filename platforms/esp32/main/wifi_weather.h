@@ -61,10 +61,14 @@ int wifi_link_is_up(void);
  * fresh; once the phone disconnects or the fix goes stale, the weather page
  * falls back to IP-based location.
  *
- * Coordinates are GCJ-02, matching the BLE MapScene/RouteGeometry origin.
+ * Coordinates are in the system named by \c wgs84: true for a WGS-84 GNSS fix
+ * from the BLE LocationFix message, false for the GCJ-02 MapScene/RouteGeometry
+ * origin. The forecast is requested in WGS-84; the AMap reverse geocode gets a
+ * GCJ-02 point converted from the fix when needed.
  * Safe to call from the BLE callback task.
  */
-void wifi_weather_set_phone_position(double latitude, double longitude);
+void wifi_weather_set_phone_position(double latitude, double longitude,
+                                     bool wgs84);
 /** Clears the phone fix, e.g. when the BLE link drops. */
 void wifi_weather_clear_phone_position(void);
 
