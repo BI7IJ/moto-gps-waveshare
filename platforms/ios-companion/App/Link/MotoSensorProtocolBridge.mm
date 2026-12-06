@@ -315,6 +315,27 @@ moto::ble::EnvironmentState EnvironmentFromInput(MotoSensorEnvironmentInput *inp
 }
 @end
 
+@implementation MotoSensorFixInput
+@end
+
+@implementation MotoSensorMotionRawInput
+@end
+
+@implementation MotoSensorMotionFusedInput
+@end
+
+@implementation MotoSensorBarometerInput
+@end
+
+@implementation MotoSensorPedometerInput
+@end
+
+@implementation MotoSensorActivityInput
+@end
+
+@implementation MotoSensorEnvironmentInput
+@end
+
 @interface MotoSensorDeviceCommand ()
 @property(nonatomic, readwrite) uint16_t sequence;
 @property(nonatomic, readwrite) BOOL ackRequested;
