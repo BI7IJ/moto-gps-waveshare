@@ -311,9 +311,9 @@ final class LocationSensorHub: NSObject {
             if let level = location.floor?.level { detail.floor = level }
             detail.timestamp = location.timestamp
             let info = location.sourceInformation
-            if info.isSimulatedBySoftware {
+            if info?.isSimulatedBySoftware == true {
                 detail.source = .simulated
-            } else if info.isProducedByAccessory {
+            } else if info?.isProducedByAccessory == true {
                 detail.source = .accessory
             } else if hasFix {
                 // Accuracy is the only public hint: GNSS fixes are a few

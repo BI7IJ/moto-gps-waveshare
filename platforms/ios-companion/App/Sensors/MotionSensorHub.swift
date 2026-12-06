@@ -234,7 +234,7 @@ final class MotionSensorHub: NSObject {
         manager.stopMagnetometerUpdates()
         altimeter.stopRelativeAltitudeUpdates()
         altimeter.stopAbsoluteAltitudeUpdates()
-        pedometer.stopPedometerUpdates()
+        pedometer.stopUpdates()
         activityManager.stopActivityUpdates()
     }
 
@@ -275,7 +275,7 @@ final class MotionSensorHub: NSObject {
                                 z: g.rotationRate.z * radians)
         }
         if let m = manager.magnetometerData {
-            raw.magnetometer = Vec3(x: m.field.x, y: m.field.y, z: m.field.z)
+            raw.magnetometer = Vec3(x: m.magneticField.x, y: m.magneticField.y, z: m.magneticField.z)
         }
 
         var fused = FusedMotionSample(timestamp: time)
@@ -328,7 +328,7 @@ final class MotionSensorHub: NSObject {
         guard absoluteAltitudeAvailable else { return }
         altimeter.startAbsoluteAltitudeUpdates(to: .main) { [weak self] data, _ in
             guard let data else { return }
-            self?.latestAbsoluteAltitudeM = data.altitude.doubleValue
+            self?.latestAbsoluteAltitudeM = data.altitude
         }
     }
 
@@ -338,8 +338,8 @@ final class MotionSensorHub: NSObject {
 
     private func startPedometer() {
         guard pedometerAvailable else { return }
-        pedometer.stopPedometerUpdates()
-        pedometer.startActivityUpdates(from: sessionStartedAt) { [weak self] data in
+        pedometer.stopUpdates()
+        pedometer.startUpdates(from: sessionStartedAt) { [weak self] data, _ in
             guard let self, let data else { return }
             let now = Date()
             // CMPedometer can call back many times a second; one frame a
@@ -368,15 +368,15 @@ final class MotionSensorHub: NSObject {
         activityManager.startActivityUpdates(to: .main) { [weak self] activity in
             guard let self, let activity else { return }
             var kind = ActivityKind.unknown
-            if activity.automotive.boolValue {
+            if activity.automotive {
                 kind = .automotive
-            } else if activity.cycling.boolValue {
+            } else if activity.cycling {
                 kind = .cycling
-            } else if activity.running.boolValue {
+            } else if activity.running {
                 kind = .running
-            } else if activity.walking.boolValue {
+            } else if activity.walking {
                 kind = .walking
-            } else if activity.stationary.boolValue {
+            } else if activity.stationary {
                 kind = .stationary
             }
             var sample = self.latestActivity

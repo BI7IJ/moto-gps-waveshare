@@ -129,46 +129,72 @@ final class PeripheralLink: NSObject {
     }
 
     func sendSensorFix(_ input: MotoSensorFixInput) {
-        sendFrames(codec?.encodeSensorFix(input))
+        guard protocolReady, let codec else { return }
+        do {
+            _ = try send(codec.encodeSensorFix(input))
+        } catch {
+            recoverFromTransportError(error.localizedDescription)
+        }
     }
 
     func sendMotionRaw(_ input: MotoSensorMotionRawInput) {
-        sendFrames(codec?.encodeMotionRaw(input))
+        guard protocolReady, let codec else { return }
+        do {
+            _ = try send(codec.encodeMotionRaw(input))
+        } catch {
+            recoverFromTransportError(error.localizedDescription)
+        }
     }
 
     func sendMotionFused(_ input: MotoSensorMotionFusedInput) {
-        sendFrames(codec?.encodeMotionFused(input))
+        guard protocolReady, let codec else { return }
+        do {
+            _ = try send(codec.encodeMotionFused(input))
+        } catch {
+            recoverFromTransportError(error.localizedDescription)
+        }
     }
 
     func sendBarometer(_ input: MotoSensorBarometerInput) {
-        sendFrames(codec?.encodeBarometer(input))
+        guard protocolReady, let codec else { return }
+        do {
+            _ = try send(codec.encodeBarometer(input))
+        } catch {
+            recoverFromTransportError(error.localizedDescription)
+        }
     }
 
     func sendPedometer(_ input: MotoSensorPedometerInput) {
-        sendFrames(codec?.encodePedometer(input))
+        guard protocolReady, let codec else { return }
+        do {
+            _ = try send(codec.encodePedometer(input))
+        } catch {
+            recoverFromTransportError(error.localizedDescription)
+        }
     }
 
     func sendActivity(_ input: MotoSensorActivityInput) {
-        sendFrames(codec?.encodeActivity(input))
+        guard protocolReady, let codec else { return }
+        do {
+            _ = try send(codec.encodeActivity(input))
+        } catch {
+            recoverFromTransportError(error.localizedDescription)
+        }
     }
 
     func sendEnvironment(_ input: MotoSensorEnvironmentInput) {
-        sendFrames(codec?.encodeEnvironment(input))
+        guard protocolReady, let codec else { return }
+        do {
+            _ = try send(codec.encodeEnvironment(input))
+        } catch {
+            recoverFromTransportError(error.localizedDescription)
+        }
     }
 
     /// Asks Core Bluetooth for a fresh RSSI of the connected round display.
     func refreshRssi() {
         guard protocolReady, let peripheral else { return }
         peripheral.readRSSI()
-    }
-
-    private func sendFrames(_ frames: [NSData]?) {
-        guard protocolReady, let frames else { return }
-        do {
-            _ = try send(frames)
-        } catch {
-            recoverFromTransportError(error.localizedDescription)
-        }
     }
 
     // MARK: - Connection lifecycle (mirrors ESP32BLECentral)
