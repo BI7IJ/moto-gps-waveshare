@@ -15,8 +15,8 @@ xcodebuild -project "$repo_root/platforms/ios-companion/PeripheralDataFlow.xcode
   -derivedDataPath "$derived_dir" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= build
 app_path="$derived_dir/Build/Products/Release-iphoneos/PeripheralDataFlow.app"
-version="$(/usr/libexec/PlistBuddy -c 'Print : CFBundleShortVersionString' "$app_path/Info.plist")"
-build_number="$(/usr/libexec/PlistBuddy -c 'Print : CFBundleVersion' "$app_path/Info.plist")"
+version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_path/Info.plist")"
+build_number="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app_path/Info.plist")"
 mkdir -p "$staging_dir/Payload"
 ditto "$app_path" "$staging_dir/Payload/PeripheralDataFlow.app"
 ipa_path="$output_dir/PeripheralDataFlow-$version-$build_number-unsigned.ipa"
