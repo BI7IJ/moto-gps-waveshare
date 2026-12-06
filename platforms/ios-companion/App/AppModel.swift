@@ -106,7 +106,7 @@ final class AppModel: ObservableObject {
 
     /// RSSI refresh cadence and the position change that recomputes sun times.
     private static let rssiInterval: TimeInterval = 5
-    private static let sunRefreshDistanceM = 5_000
+    private static let sunRefreshDistanceM: Double = 5_000
     private static let sunRefreshInterval: TimeInterval = 600
     private var rssiTask: Task<Void, Never>?
     private var latestRssi: Int?
@@ -222,7 +222,7 @@ final class AppModel: ObservableObject {
         input.hasFix = value.hasFix
         input.latitudeE6 = Self.coordinateE6(value.latitude)
         input.longitudeE6 = Self.coordinateE6(value.longitude)
-        input.accuracyDm = Self.saturate(UInt16.max, (value.horizontalAccuracy * 10).rounded())
+        input.accuracyDm = Self.saturate(Double(UInt16.max), (value.horizontalAccuracy * 10).rounded())
         input.speedDeciKPH = value.speedMps.map { Int32(($0 * 3.6 * 10).rounded()) } ?? -1
         if let heading = value.headingDeg {
             input.headingCentiDegrees = Int32((heading * 100).rounded())
@@ -259,7 +259,7 @@ final class AppModel: ObservableObject {
         }
         if let accuracy = value.verticalAccuracyM {
             input.hasVerticalAccuracy = true
-            input.verticalAccuracyDm = Self.saturate(UInt16.max, (accuracy * 10).rounded())
+            input.verticalAccuracyDm = Self.saturate(Double(UInt16.max), (accuracy * 10).rounded())
         }
         if let speed = value.speedMps {
             input.hasSpeed = true
@@ -267,13 +267,13 @@ final class AppModel: ObservableObject {
         }
         if let accuracy = value.speedAccuracyMps {
             input.hasSpeedAccuracy = true
-            input.speedAccuracyCms = Self.saturate(UInt16.max, (accuracy * 100).rounded())
+            input.speedAccuracyCms = Self.saturate(Double(UInt16.max), (accuracy * 100).rounded())
         }
         if let course = value.courseDeg, course >= 0, course < 360 {
             input.courseCdeg = Self.cdeg(course)
             if let accuracy = value.courseAccuracyDeg, accuracy >= 0 {
                 input.hasCourseAccuracy = true
-                input.courseAccuracyDdeg = Self.saturate(UInt16.max, (accuracy * 10).rounded())
+                input.courseAccuracyDdeg = Self.saturate(Double(UInt16.max), (accuracy * 10).rounded())
             }
         }
         if let floor = value.floor {

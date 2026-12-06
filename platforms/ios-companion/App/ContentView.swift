@@ -35,6 +35,11 @@ private func fmt(_ value: Int?, _ suffix: String = "") -> String {
     return "\(value)\(suffix)"
 }
 
+private func fmt(_ value: Double?, _ format: String, unit: String) -> String {
+    guard let value, value.isFinite else { return "—" }
+    return String(format: format, value) + " " + unit
+}
+
 private func fmt(_ vector: Vec3?, _ format: String, unit: String) -> String {
     guard let vector else { return "—" }
     return String(format: "[\(format) \(format) \(format)] %@", vector.x, vector.y, vector.z, unit)
